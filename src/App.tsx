@@ -19,6 +19,10 @@ import QuestionBankGuru from './screens/guru/QuestionBank';
 import FinanceGuru from './screens/guru/Finance';
 import OfflineGraderGuru from './screens/guru/OfflineGrader';
 import WaliMuridDashboard from './screens/walimurid/Dashboard';
+import WaliMuridRaporView from './screens/walimurid/RaporView';
+import RaporModule from './screens/rapor/RaporModule';
+import RaporSettingsDesign from './screens/rapor/RaporSettingsDesign';
+import RaporSettingsSignatures from './screens/rapor/RaporSettingsSignatures';
 import SchedulesScreen from './screens/Schedules';
 import AcademicCalendar from './screens/AcademicCalendar';
 import AssignmentsScreen from './screens/Assignments';
@@ -92,6 +96,19 @@ export default function App() {
                 <Route path="students" element={<StudentsAdmin />} />
                 <Route path="attendance" element={<AttendanceGuru />} />
                 <Route path="grades" element={<GradesGuru />} />
+                <Route path="rapor" element={<Navigate to="dashboard" replace />} />
+                <Route path="rapor/dashboard" element={<RaporModule section="dashboard" />} />
+                <Route path="rapor/data" element={<RaporModule section="data" />} />
+                <Route path="rapor/nilai" element={<RaporModule section="nilai" />} />
+                <Route path="rapor/kehadiran" element={<RaporModule section="kehadiran" />} />
+                <Route path="rapor/akhlak" element={<RaporModule section="akhlak" />} />
+                <Route path="rapor/hafalan" element={<RaporModule section="hafalan" />} />
+                <Route path="rapor/catatan" element={<RaporModule section="catatan" />} />
+                <Route path="rapor/kenaikan" element={<RaporModule section="kenaikan" />} />
+                <Route path="rapor/cetak" element={<RaporModule section="cetak" />} />
+                <Route path="rapor/arsip" element={<RaporModule section="arsip" />} />
+                <Route path="rapor/desain" element={<RaporSettingsDesign />} />
+                <Route path="rapor/tanda-tangan" element={<RaporSettingsSignatures />} />
                 <Route path="koreksi-foto" element={<OfflineGraderGuru />} />
                 <Route path="assignments" element={<AssignmentsScreen />} />
                 <Route path="schedules" element={<SchedulesScreen />} />
@@ -113,6 +130,19 @@ export default function App() {
                 <Route path="students" element={<StudentsAdmin />} />
                 <Route path="attendance" element={<AttendanceGuru />} />
                 <Route path="grades" element={<GradesGuru />} />
+                <Route path="rapor" element={<Navigate to="dashboard" replace />} />
+                <Route path="rapor/dashboard" element={<RaporModule section="dashboard" />} />
+                <Route path="rapor/data" element={<RaporModule section="data" />} />
+                <Route path="rapor/nilai" element={<RaporModule section="nilai" />} />
+                <Route path="rapor/kehadiran" element={<RaporModule section="kehadiran" />} />
+                <Route path="rapor/akhlak" element={<RaporModule section="akhlak" />} />
+                <Route path="rapor/hafalan" element={<RaporModule section="hafalan" />} />
+                <Route path="rapor/catatan" element={<RaporModule section="catatan" />} />
+                <Route path="rapor/kenaikan" element={<RaporModule section="kenaikan" />} />
+                <Route path="rapor/cetak" element={<RaporModule section="cetak" />} />
+                <Route path="rapor/arsip" element={<RaporModule section="arsip" />} />
+                <Route path="rapor/desain" element={<RaporSettingsDesign />} />
+                <Route path="rapor/tanda-tangan" element={<RaporSettingsSignatures />} />
                 <Route path="koreksi-foto" element={<OfflineGraderGuru />} />
                 <Route path="assignments" element={<AssignmentsScreen />} />
                 <Route path="schedules" element={<SchedulesScreen />} />
@@ -131,6 +161,7 @@ export default function App() {
               }>
                 <Route index element={<Navigate to="dashboard" replace />} />
                 <Route path="dashboard" element={<WaliMuridDashboard />} />
+                <Route path="rapor" element={<WaliMuridRaporView />} />
                 <Route path="assignments" element={<AssignmentsScreen />} />
                 <Route path="calendar" element={<AcademicCalendar />} />
                 <Route path="announcements" element={<AnnouncementsAdmin />} />
