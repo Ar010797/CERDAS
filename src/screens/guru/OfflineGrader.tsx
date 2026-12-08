@@ -45,7 +45,9 @@ import {
   UserCheck,
   Lock,
   Image as ImageIcon,
-  Check
+  Check,
+  ChevronDown,
+  ChevronUp
 } from 'lucide-react';
 
 interface Student {
@@ -197,6 +199,27 @@ function createDefaultMcqItems(count: number): AnswerKeyItem[] {
   }));
 }
 
+function slugKeyPart(val: string): string {
+  return String(val || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 60);
+}
+
+function buildAutoKeyDocId(classId: string, subject: string, category: AssessmentCategory): string {
+  return `auto__${slugKeyPart(classId)}__${slugKeyPart(subject)}__${slugKeyPart(category)}`;
+}
+
+function getTimestampMillis(val: any): number {
+  if (!val) return 0;
+  if (typeof val?.toMillis === 'function') return val.toMillis();
+  if (typeof val?.seconds === 'number') return val.seconds * 1000;
+  const parsed = Date.parse(String(val));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 async function generateOrientedImageData(
   file: File,
   deg: number,
@@ -337,13 +360,20 @@ export default function OfflineGrader() {
   const [assessmentDate, setAssessmentDate] = useState<string>(getTodayDateString);
   const [examTitle, setExamTitle] = useState<string>('Penilaian Offline');
 
-  // Step 2: Kunci Jawaban Guru
+  // Step 2: Kunci Jawaban Guru (tersimpan & dimuat otomatis per kelas + mapel + jenis penilaian)
   const [savedKeys, setSavedKeys] = useState<SavedAnswerKey[]>([]);
+  const [keysLoadedForClass, setKeysLoadedForClass] = useState<string>('');
   const [activeKeyId, setActiveKeyId] = useState<string>('');
   const [answerKey, setAnswerKey] = useState<AnswerKeyItem[]>(() => createDefaultMcqItems(10));
   const [bulkKeyInput, setBulkKeyInput] = useState<string>('');
-  const [quickMcqCount, setQuickMcqCount] = useState<number>(10);
+  const [quickMcqCount, setQuickMcqCount] = useState<string>('10');
   const [savingKey, setSavingKey] = useState<boolean>(false);
+  const [keyAutoSaveState, setKeyAutoSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [isKeyCollapsed, setIsKeyCollapsed] = useState<boolean>(false);
+  const [gradeJustSavedForStudent, setGradeJustSavedForStudent] = useState<string>('');
+
+  const lastLoadedKeyContextRef = useRef<string>('');
+  const keyDirtyRef = useRef<boolean>(false);
 
   // Step 3: Unggah & Pemeriksaan Foto
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -441,9 +471,18 @@ export default function OfflineGrader() {
       }
     });
 
+    // Reset tracking kunci saat ganti kelas agar kunci kelas baru dimuat otomatis
+    setKeysLoadedForClass('');
+    setActiveKeyId('');
+    keyDirtyRef.current = false;
+    lastLoadedKeyContextRef.current = '';
+
     const qKeys = query(collection(db, 'kunci_jawaban_offline'), where('classId', '==', selectedClass));
     const unsubKeys = onSnapshot(qKeys, (snap) => {
-      setSavedKeys(snap.docs.map((d) => ({ id: d.id, ...d.data() } as SavedAnswerKey)));
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as SavedAnswerKey));
+      list.sort((a, b) => getTimestampMillis(b.updatedAt) - getTimestampMillis(a.updatedAt));
+      setSavedKeys(list);
+      setKeysLoadedForClass(selectedClass);
     });
 
     const qHistory = query(
@@ -481,6 +520,172 @@ export default function OfflineGrader() {
       if (previewUrl) URL.revokeObjectURL(previewUrl);
     };
   }, [previewUrl]);
+
+  // Helper: simpan kunci jawaban aktif ke Firestore + cache lokal agar tidak perlu input ulang saat ganti siswa / muat ulang
+  const persistActiveAnswerKey = async (silent = true): Promise<string> => {
+    const cleanSubj = effectiveSubject.trim();
+    if (!selectedClass || !cleanSubj || answerKey.length === 0) return activeKeyId;
+    if (!answerKey.every((k) => String(k.correctAnswer).trim().length > 0)) return activeKeyId;
+
+    const autoDocId = buildAutoKeyDocId(selectedClass, cleanSubj, assessmentCategory);
+    const targetDocId = activeKeyId || autoDocId;
+    const catShort = CATEGORY_OPTIONS.find((c) => c.value === assessmentCategory)?.shortLabel || 'Penilaian';
+    const resolvedTitle =
+      examTitle.trim() && examTitle.trim() !== 'Penilaian Offline'
+        ? examTitle.trim()
+        : `${catShort} ${cleanSubj}`;
+
+    const cleanItems: AnswerKeyItem[] = answerKey.map((item, idx) => ({
+      number: Number(item.number) || idx + 1,
+      type: item.type === 'essay' ? 'essay' : 'multiple_choice',
+      correctAnswer: String(item.correctAnswer || '').trim(),
+      points: Number(item.points) > 0 ? Number(item.points) : 1,
+      notes: String(item.notes || '').trim()
+    }));
+
+    try {
+      localStorage.setItem(
+        `offline_grader_key__${autoDocId}`,
+        JSON.stringify({
+          id: targetDocId,
+          title: resolvedTitle,
+          classId: selectedClass,
+          subject: cleanSubj,
+          assessmentCategory,
+          items: cleanItems,
+          savedAtIso: new Date().toISOString()
+        })
+      );
+    } catch {
+      // ignore storage quota issues
+    }
+
+    if (silent) setKeyAutoSaveState('saving');
+    try {
+      await setDoc(
+        doc(db, 'kunci_jawaban_offline', targetDocId),
+        {
+          title: resolvedTitle,
+          classId: selectedClass,
+          subject: cleanSubj,
+          assessmentCategory,
+          items: cleanItems,
+          createdBy: userData?.name || 'Guru',
+          updatedAt: serverTimestamp(),
+          updatedAtIso: new Date().toISOString()
+        },
+        { merge: true }
+      );
+      if (activeKeyId !== targetDocId) setActiveKeyId(targetDocId);
+      keyDirtyRef.current = false;
+      setKeyAutoSaveState('saved');
+      return targetDocId;
+    } catch (err) {
+      console.warn('Auto-save answer key warning:', err);
+      if (silent) setKeyAutoSaveState('idle');
+      throw err;
+    }
+  };
+
+  // Muat otomatis kunci jawaban yang sudah pernah dimasukkan saat memilih / berpindah mapel atau jenis penilaian
+  // (Saat hanya ganti siswa pada mapel yang sama, kunci jawaban tetap aktif & tidak berubah)
+  useEffect(() => {
+    const cleanSubj = effectiveSubject.trim();
+    if (!selectedClass || !cleanSubj) return;
+
+    const normSubj = cleanSubj.toLowerCase();
+    const contextSig = `${selectedClass}||${normSubj}||${assessmentCategory}`;
+    if (lastLoadedKeyContextRef.current === contextSig) return;
+
+    const autoDocId = buildAutoKeyDocId(selectedClass, cleanSubj, assessmentCategory);
+
+    // Tunggu snapshot Firestore kelas aktif siap agar data selalu sinkron antar perangkat
+    if (keysLoadedForClass !== selectedClass) {
+      try {
+        const cachedRaw = localStorage.getItem(`offline_grader_key__${autoDocId}`);
+        if (cachedRaw) {
+          const cached = JSON.parse(cachedRaw);
+          if (Array.isArray(cached?.items) && cached.items.length > 0 && !keyDirtyRef.current) {
+            setAnswerKey(cached.items);
+            setQuickMcqCount(String(cached.items.length));
+            if (cached.id) setActiveKeyId(cached.id);
+            if (cached.title) setExamTitle(cached.title);
+            setKeyAutoSaveState('saved');
+          }
+        }
+      } catch {
+        // ignore invalid cache
+      }
+      return;
+    }
+
+    lastLoadedKeyContextRef.current = contextSig;
+    keyDirtyRef.current = false;
+
+    const exactAuto = savedKeys.find((k) => k.id === autoDocId && Array.isArray(k.items) && k.items.length > 0);
+    const exactSubjCat = savedKeys.find(
+      (k) =>
+        String(k.subject || '').trim().toLowerCase() === normSubj &&
+        k.assessmentCategory === assessmentCategory &&
+        Array.isArray(k.items) &&
+        k.items.length > 0
+    );
+    const sameSubjAnyCat = savedKeys.find(
+      (k) =>
+        String(k.subject || '').trim().toLowerCase() === normSubj &&
+        Array.isArray(k.items) &&
+        k.items.length > 0
+    );
+
+    const matched = exactAuto || exactSubjCat || sameSubjAnyCat;
+    if (matched) {
+      const isExactCat = matched.assessmentCategory === assessmentCategory;
+      setAnswerKey(matched.items);
+      setQuickMcqCount(String(matched.items.length));
+      setActiveKeyId(isExactCat ? matched.id : '');
+      if (isExactCat && matched.title) {
+        setExamTitle(matched.title);
+      }
+      setKeyAutoSaveState('saved');
+      return;
+    }
+
+    // Fallback cache lokal jika belum sempat tersimpan ke Firestore
+    try {
+      const cachedRaw = localStorage.getItem(`offline_grader_key__${autoDocId}`);
+      if (cachedRaw) {
+        const cached = JSON.parse(cachedRaw);
+        if (Array.isArray(cached?.items) && cached.items.length > 0) {
+          setAnswerKey(cached.items);
+          setQuickMcqCount(String(cached.items.length));
+          setActiveKeyId(cached.id || '');
+          if (cached.title) setExamTitle(cached.title);
+          setKeyAutoSaveState('saved');
+          return;
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    // Belum ada kunci tersimpan untuk mapel ini — mulai bersih dengan 10 PG default siap diedit
+    setActiveKeyId('');
+    setKeyAutoSaveState('idle');
+    setAnswerKey(createDefaultMcqItems(10));
+    setQuickMcqCount('10');
+  }, [selectedClass, effectiveSubject, assessmentCategory, savedKeys, keysLoadedForClass]);
+
+  // Simpan otomatis ke Firestore (debounce 800ms) setiap kali guru mengubah kunci jawaban
+  useEffect(() => {
+    if (!keyDirtyRef.current) return;
+    if (!selectedClass || !effectiveSubject.trim() || !isAnswerKeyComplete) return;
+
+    const timer = setTimeout(() => {
+      persistActiveAnswerKey(true).catch(() => {});
+    }, 800);
+
+    return () => clearTimeout(timer);
+  }, [answerKey, examTitle, selectedClass, effectiveSubject, assessmentCategory, isAnswerKeyComplete]);
 
   const gradedStudentIdsForCurrentTitle = useMemo(() => {
     const cleanTitle = examTitle.trim().toLowerCase();
@@ -545,22 +750,57 @@ export default function OfflineGrader() {
       };
     });
 
+    keyDirtyRef.current = true;
     setAnswerKey(newItems);
-    setQuickMcqCount(newItems.length);
-    showToast(`Berhasil menerapkan ${newItems.length} kunci jawaban Pilihan Ganda.`, 'success');
+    setQuickMcqCount(String(newItems.length));
+    showToast(`Berhasil menerapkan ${newItems.length} kunci jawaban Pilihan Ganda (tersimpan otomatis).`, 'success');
   };
 
-  const handleGenerateMcqTemplate = (count: number) => {
-    const safeCount = Math.min(Math.max(count, 1), 100);
-    setQuickMcqCount(safeCount);
-    setAnswerKey(createDefaultMcqItems(safeCount));
-    showToast(`Templat ${safeCount} soal Pilihan Ganda siap diisi.`, 'success');
+  const handleGenerateMcqTemplate = (rawCount: number | string) => {
+    const parsed = typeof rawCount === 'number' ? rawCount : parseInt(String(rawCount).trim(), 10);
+    if (!Number.isFinite(parsed) || parsed < 1) {
+      showToast('Masukkan jumlah soal antara 1 sampai 100.', 'error');
+      return;
+    }
+    const safeCount = Math.min(Math.max(Math.round(parsed), 1), 100);
+    setQuickMcqCount(String(safeCount));
+
+    // Hitung bobot merata tepat 100 poin (misal 40 soal = 2.5 poin/soal)
+    const perItem = Math.floor((100 / safeCount) * 10) / 10;
+    const remainder = Math.round((100 - perItem * safeCount) * 10) / 10;
+
+    keyDirtyRef.current = true;
+    setAnswerKey((prev) => {
+      const prevByNum = new Map<number, AnswerKeyItem>();
+      prev.forEach((it) => {
+        if (it.type === 'multiple_choice') prevByNum.set(it.number, it);
+      });
+      return Array.from({ length: safeCount }, (_, idx) => {
+        const num = idx + 1;
+        const existing = prevByNum.get(num);
+        const pts = idx === safeCount - 1 ? Math.round((perItem + remainder) * 10) / 10 : perItem;
+        return {
+          number: num,
+          type: 'multiple_choice' as const,
+          correctAnswer: existing?.correctAnswer || 'A',
+          points: pts,
+          notes: existing?.notes || ''
+        };
+      });
+    });
+
+    if (parsed > 100) {
+      showToast('Maksimal 100 soal per lembar. Grid 100 soal Pilihan Ganda telah dibuat.', 'success');
+    } else {
+      showToast(`Grid ${safeCount} soal Pilihan Ganda siap diisi.`, 'success');
+    }
   };
 
   const handleNormalizePointsTo100 = () => {
     if (answerKey.length === 0) return;
     const perItem = Math.floor((100 / answerKey.length) * 10) / 10;
     const remainder = Math.round((100 - perItem * answerKey.length) * 10) / 10;
+    keyDirtyRef.current = true;
     setAnswerKey((prev) =>
       prev.map((item, idx) => ({
         ...item,
@@ -571,6 +811,7 @@ export default function OfflineGrader() {
   };
 
   const handleAddKeyItem = (type: 'multiple_choice' | 'essay') => {
+    keyDirtyRef.current = true;
     setAnswerKey((prev) => {
       const nextNum = prev.length > 0 ? Math.max(...prev.map((i) => i.number)) + 1 : 1;
       return [
@@ -587,10 +828,12 @@ export default function OfflineGrader() {
   };
 
   const handleUpdateKeyItem = (index: number, patch: Partial<AnswerKeyItem>) => {
+    keyDirtyRef.current = true;
     setAnswerKey((prev) => prev.map((item, idx) => (idx === index ? { ...item, ...patch } : item)));
   };
 
   const handleRemoveKeyItem = (index: number) => {
+    keyDirtyRef.current = true;
     setAnswerKey((prev) =>
       prev
         .filter((_, idx) => idx !== index)
@@ -614,27 +857,11 @@ export default function OfflineGrader() {
 
     setSavingKey(true);
     try {
-      const payload = {
-        title: examTitle.trim(),
-        classId: selectedClass,
-        subject: effectiveSubject,
-        assessmentCategory,
-        items: answerKey,
-        createdBy: userData?.name || 'Guru',
-        updatedAt: serverTimestamp()
-      };
-
-      if (activeKeyId) {
-        await setDoc(doc(db, 'kunci_jawaban_offline', activeKeyId), payload, { merge: true });
-        showToast('Perubahan template kunci jawaban berhasil disimpan!', 'success');
-      } else {
-        const docRef = await addDoc(collection(db, 'kunci_jawaban_offline'), {
-          ...payload,
-          createdAt: serverTimestamp()
-        });
-        setActiveKeyId(docRef.id);
-        showToast('Template kunci jawaban tersimpan dan dapat dipakai ulang untuk seluruh siswa!', 'success');
-      }
+      await persistActiveAnswerKey(false);
+      showToast(
+        `Kunci jawaban ${effectiveSubject} (${answerKey.length} soal) tersimpan dan otomatis dipakai untuk seluruh siswa!`,
+        'success'
+      );
     } catch (err: any) {
       showToast('Gagal menyimpan kunci jawaban: ' + (err?.message || 'Error'), 'error');
     } finally {
@@ -643,26 +870,40 @@ export default function OfflineGrader() {
   };
 
   const handleLoadSavedKey = (saved: SavedAnswerKey) => {
+    const nextCat = saved.assessmentCategory || 'ulanganHarian';
+    const nextSubj = String(saved.subject || '').trim();
+    lastLoadedKeyContextRef.current = `${selectedClass}||${nextSubj.toLowerCase()}||${nextCat}`;
+    keyDirtyRef.current = false;
+
     setActiveKeyId(saved.id);
     setExamTitle(saved.title);
-    setAssessmentCategory(saved.assessmentCategory || 'ulanganHarian');
-    if (subjects.includes(saved.subject)) {
-      setSelectedSubject(saved.subject);
+    setAssessmentCategory(nextCat);
+    if (subjects.includes(nextSubj)) {
+      setSelectedSubject(nextSubj);
     } else {
       setSelectedSubject('__custom__');
-      setCustomSubject(saved.subject);
+      setCustomSubject(nextSubj);
     }
     setAnswerKey(saved.items || []);
-    setQuickMcqCount(saved.items?.length || 10);
+    setQuickMcqCount(String(saved.items?.length || 10));
+    setKeyAutoSaveState('saved');
     setGradingResult(null);
     setPhotoRejection(null);
-    showToast(`Kunci jawaban "${saved.title}" dimuat.`, 'success');
+    showToast(`Kunci jawaban "${saved.title}" (${nextSubj}) dimuat.`, 'success');
   };
 
   const handleDeleteSavedKey = async (id: string) => {
     try {
       await deleteDoc(doc(db, 'kunci_jawaban_offline', id));
-      if (activeKeyId === id) setActiveKeyId('');
+      try {
+        localStorage.removeItem(`offline_grader_key__${id}`);
+      } catch {
+        // ignore
+      }
+      if (activeKeyId === id) {
+        setActiveKeyId('');
+        setKeyAutoSaveState('idle');
+      }
       showToast('Template kunci jawaban dihapus.', 'success');
     } catch (err: any) {
       showToast('Gagal menghapus template: ' + (err?.message || ''), 'error');
@@ -866,6 +1107,12 @@ export default function OfflineGrader() {
     setGradingResult(null);
     setPhotoRejection(null);
     setTeacherApprovedFinal(false);
+    setGradeJustSavedForStudent('');
+
+    // Pastikan kunci jawaban mapel ini otomatis tersimpan sebelum koreksi dijalankan
+    if (keyDirtyRef.current || !activeKeyId) {
+      persistActiveAnswerKey(true).catch(() => {});
+    }
 
     try {
       let uploadBlob: Blob = selectedFile;
@@ -1435,8 +1682,14 @@ export default function OfflineGrader() {
         );
       }
 
+      // Pastikan kunci jawaban mapel ini ikut tersimpan agar siswa berikutnya langsung pakai kunci yang sama
+      if (keyDirtyRef.current || !activeKeyId) {
+        persistActiveAnswerKey(true).catch(() => {});
+      }
+      setGradeJustSavedForStudent(targetStudentId);
+
       showToast(
-        `Nilai ${targetStudentName} (${gradingResult.scoreScale100}) berhasil disimpan ke ${CATEGORY_LABELS[assessmentCategory]} ${effectiveSubject} pada tanggal ${assessmentDate}.`,
+        `Nilai ${targetStudentName} (${gradingResult.scoreScale100}) berhasil disimpan ke ${CATEGORY_LABELS[assessmentCategory]} ${effectiveSubject}. Klik "Siswa Berikutnya" untuk lanjut dengan kunci jawaban yang sama.`,
         'success'
       );
     } catch (err: any) {
@@ -1456,21 +1709,34 @@ export default function OfflineGrader() {
     setGradingResult(null);
     setPhotoRejection(null);
     setTeacherApprovedFinal(false);
+    setGradeJustSavedForStudent('');
 
+    let nextName = '';
     if (studentInputMode === 'manual') {
       setManualStudentName('');
       setManualStudentAbsen('');
     } else if (students.length > 0) {
       const currentIdx = students.findIndex((s) => s.id === selectedStudentId);
-      const nextUngraded = students.find(
-        (s, idx) => idx > currentIdx && !gradedStudentIdsForCurrentTitle.has(s.id)
-      );
+      const nextUngraded =
+        students.find((s, idx) => idx > currentIdx && !gradedStudentIdsForCurrentTitle.has(s.id)) ||
+        students.find((s, idx) => idx !== currentIdx && !gradedStudentIdsForCurrentTitle.has(s.id));
       if (nextUngraded) {
         setSelectedStudentId(nextUngraded.id);
+        nextName = nextUngraded.name;
       } else if (currentIdx >= 0 && currentIdx + 1 < students.length) {
         setSelectedStudentId(students[currentIdx + 1].id);
+        nextName = students[currentIdx + 1].name;
       }
     }
+
+    // Ringkas panel kunci secara otomatis agar di HP guru langsung fokus ke pilih siswa & foto
+    setIsKeyCollapsed(true);
+    showToast(
+      nextName
+        ? `Siap koreksi ${nextName} — kunci ${effectiveSubject} (${answerKey.length} soal) tetap aktif.`
+        : `Siap untuk siswa berikutnya — kunci ${effectiveSubject} (${answerKey.length} soal) tetap aktif.`,
+      'success'
+    );
   };
 
   const handleExportHistoryPDF = () => {
@@ -1746,6 +2012,15 @@ export default function OfflineGrader() {
                     value={selectedStudentId}
                     onChange={(e) => {
                       setSelectedStudentId(e.target.value);
+                      if (gradeJustSavedForStudent) {
+                        if (previewUrl) URL.revokeObjectURL(previewUrl);
+                        setSelectedFile(null);
+                        setPreviewUrl('');
+                        setOrientedPhotoDataUrl('');
+                        setRotationDeg(0);
+                        setPhotoRejection(null);
+                        setGradeJustSavedForStudent('');
+                      }
                       setGradingResult(null);
                       setTeacherApprovedFinal(false);
                     }}
@@ -1882,70 +2157,128 @@ export default function OfflineGrader() {
 
           {/* TAHAP 2: KUNCI JAWABAN GURU */}
           <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-2xs overflow-hidden">
-            <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-800/40">
-              <div className="flex items-center gap-2.5">
-                <span className="w-6 h-6 rounded-lg bg-indigo-600 text-white text-xs font-bold flex items-center justify-center tabular-nums">
+            <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-800/40">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="w-6 h-6 rounded-lg bg-indigo-600 text-white text-xs font-bold flex items-center justify-center tabular-nums shrink-0">
                   2
                 </span>
-                <div>
-                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">Kunci Jawaban Guru</h2>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Acuan koreksi otomatis Pilihan Ganda (A–E) & Isian
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">Kunci Jawaban Guru</h2>
+                    {keyAutoSaveState === 'saving' && (
+                      <span className="text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                        • Menyimpan...
+                      </span>
+                    )}
+                    {keyAutoSaveState === 'saved' && (
+                      <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-0.5">
+                        <CheckCircle2 className="w-3 h-3" />
+                        Tersimpan otomatis
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                    Cukup isi 1× per mapel — otomatis dipakai saat ganti siswa
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={handleSaveKeyTemplate}
-                disabled={savingKey}
-                className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
-              >
-                {savingKey ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                <span>{activeKeyId ? 'Perbarui' : 'Simpan Template'}</span>
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setIsKeyCollapsed((prev) => !prev)}
+                  className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                >
+                  {isKeyCollapsed ? (
+                    <>
+                      <ChevronDown className="w-3.5 h-3.5" />
+                      <span>Ubah Kunci</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronUp className="w-3.5 h-3.5" />
+                      <span>Ringkas</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveKeyTemplate}
+                  disabled={savingKey}
+                  className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  {savingKey ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                  <span>{activeKeyId ? 'Simpan' : 'Simpan'}</span>
+                </button>
+              </div>
             </div>
 
+            {isKeyCollapsed ? (
+              <div className="p-4 flex flex-wrap items-center justify-between gap-2 bg-emerald-50/60 dark:bg-emerald-950/20">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Lock className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <p className="text-xs text-slate-700 dark:text-slate-200">
+                    Kunci aktif <strong>{effectiveSubject || 'Mapel'}</strong> (
+                    {CATEGORY_OPTIONS.find((c) => c.value === assessmentCategory)?.shortLabel}) •{' '}
+                    <strong className="tabular-nums">{answerKey.length} soal</strong> •{' '}
+                    <span className="tabular-nums">{totalKeyPoints} poin</span> — tetap dipakai untuk siswa berikutnya.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsKeyCollapsed(false)}
+                  className="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:underline shrink-0 cursor-pointer"
+                >
+                  Lihat / Edit
+                </button>
+              </div>
+            ) : (
             <div className="p-4 sm:p-5 space-y-4">
               {savedKeys.length > 0 && (
                 <div className="space-y-1.5">
                   <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">
-                    Template Tersimpan ({selectedClass})
+                    Kunci Tersimpan ({selectedClass})
                   </label>
                   <div className="flex flex-wrap gap-1.5">
-                    {savedKeys.map((k) => (
-                      <div
-                        key={k.id}
-                        className={`inline-flex items-center rounded-xl border text-xs transition-colors ${
-                          activeKeyId === k.id
-                            ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-400 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 font-bold'
-                            : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => handleLoadSavedKey(k)}
-                          className="px-2.5 py-1.5 flex items-center gap-1.5 cursor-pointer"
+                    {savedKeys.map((k) => {
+                      const catShort =
+                        CATEGORY_OPTIONS.find((c) => c.value === k.assessmentCategory)?.shortLabel || 'UH';
+                      return (
+                        <div
+                          key={k.id}
+                          className={`inline-flex items-center rounded-xl border text-xs transition-colors ${
+                            activeKeyId === k.id
+                              ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-400 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 font-bold'
+                              : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                          }`}
                         >
-                          <KeyRound className="w-3 h-3" />
-                          <span>
-                            {k.title} ({k.items?.length || 0} soal)
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteSavedKey(k.id)}
-                          className="pr-2 pl-1 py-1.5 text-slate-400 hover:text-rose-500 cursor-pointer"
-                          title="Hapus template"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      </div>
-                    ))}
+                          <button
+                            type="button"
+                            onClick={() => handleLoadSavedKey(k)}
+                            className="px-2.5 py-1.5 flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <KeyRound className="w-3 h-3 shrink-0" />
+                            <span>
+                              {k.subject} • {catShort} ({k.items?.length || 0} soal)
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSavedKey(k.id)}
+                            className="pr-2 pl-1 py-1.5 text-slate-400 hover:text-rose-500 cursor-pointer"
+                            title="Hapus kunci tersimpan"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
                     {activeKeyId && (
                       <button
                         type="button"
                         onClick={() => {
                           setActiveKeyId('');
+                          setKeyAutoSaveState('idle');
+                          keyDirtyRef.current = false;
                           setExamTitle('Penilaian Offline Baru');
                         }}
                         className="px-2.5 py-1.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-500 hover:text-indigo-600 cursor-pointer"
@@ -1966,14 +2299,34 @@ export default function OfflineGrader() {
                   <div className="flex items-center gap-1.5">
                     <span className="text-[11px] text-slate-500 dark:text-slate-400">Jumlah:</span>
                     <input
-                      type="number"
-                      min={1}
-                      max={100}
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      aria-label="Jumlah soal pilihan ganda (1 sampai 100)"
+                      placeholder="1-100"
                       value={quickMcqCount}
-                      onChange={(e) =>
-                        setQuickMcqCount(Math.min(100, Math.max(1, parseInt(e.target.value, 10) || 1)))
-                      }
-                      className="w-14 px-2 py-1 text-center text-xs font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-800 dark:text-white tabular-nums"
+                      onFocus={(e) => e.currentTarget.select()}
+                      onChange={(e) => {
+                        const digitsOnly = e.target.value.replace(/[^0-9]/g, '').slice(0, 3);
+                        setQuickMcqCount(digitsOnly);
+                      }}
+                      onBlur={() => {
+                        const parsed = parseInt(quickMcqCount, 10);
+                        if (!Number.isFinite(parsed) || parsed < 1) {
+                          setQuickMcqCount(String(answerKey.length || 10));
+                        } else if (parsed > 100) {
+                          setQuickMcqCount('100');
+                        } else {
+                          setQuickMcqCount(String(parsed));
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleGenerateMcqTemplate(quickMcqCount);
+                        }
+                      }}
+                      className="w-16 px-2 py-1 text-center text-xs font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-800 dark:text-white tabular-nums outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                     <button
                       type="button"
@@ -1983,6 +2336,24 @@ export default function OfflineGrader() {
                       Buat Grid
                     </button>
                   </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 mr-0.5">Cepat:</span>
+                  {[5, 10, 15, 20, 25, 30, 35, 40, 50].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => handleGenerateMcqTemplate(preset)}
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border transition-colors cursor-pointer tabular-nums ${
+                        answerKey.length === preset && answerKey.every((k) => k.type === 'multiple_choice')
+                          ? 'bg-indigo-600 border-indigo-600 text-white'
+                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-400'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
                 </div>
 
                 <div className="flex gap-2">
@@ -2125,6 +2496,7 @@ export default function OfflineGrader() {
                 </button>
               </div>
             </div>
+            )}
           </section>
         </div>
 
@@ -2683,6 +3055,18 @@ export default function OfflineGrader() {
                   <div className="flex flex-wrap items-center justify-end gap-2">
                     <button
                       type="button"
+                      onClick={handleNextStudent}
+                      className={`px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                        gradeJustSavedForStudent
+                          ? 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm'
+                          : 'bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      <span>Siswa Berikutnya (Kunci Sama)</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
                       onClick={handleSaveGradeToDatabase}
                       disabled={savingGrade || !canFinalizeAndSave}
                       className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs sm:text-sm font-bold flex items-center gap-2 shadow-sm cursor-pointer transition-colors"
@@ -2695,7 +3079,9 @@ export default function OfflineGrader() {
                       <span>
                         {savingGrade
                           ? 'Menyimpan Nilai & Foto Asli...'
-                          : `Simpan Nilai ke ${CATEGORY_OPTIONS.find((c) => c.value === assessmentCategory)?.shortLabel}`}
+                          : gradeJustSavedForStudent
+                            ? 'Tersimpan — Simpan Ulang'
+                            : `Simpan Nilai ke ${CATEGORY_OPTIONS.find((c) => c.value === assessmentCategory)?.shortLabel}`}
                       </span>
                     </button>
                   </div>
