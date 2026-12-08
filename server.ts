@@ -1,7 +1,7 @@
 import express from "express";
 import path from "path";
 import multer from "multer";
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { createServer as createViteServer } from "vite";
 import { PDFParse } from "pdf-parse";
 import mammoth from "mammoth";
@@ -46,14 +46,26 @@ async function startServer() {
     });
   };
 
-  // Helper for Gemini retry with multi-model fallback to survive 503/429 spikes or model transitions
+  // Helper for Gemini retry with active multi-model fallback and exponential backoff
+  const mapToActiveModel = (modelName?: string): string => {
+    const raw = String(modelName || "").trim();
+    if (
+      !raw ||
+      raw === "gemini-flash-latest" ||
+      raw === "gemini-3.8-flash" ||
+      raw === "gemini-2.0-flash" ||
+      raw === "gemini-1.5-flash" ||
+      raw === "gemini-1.5-pro" ||
+      raw === "gemini-pro"
+    ) {
+      return "gemini-4-hydrogen";
+    }
+    return raw;
+  };
+
   const callGeminiWithRetry = async (ai: GoogleGenAI, params: any) => {
-    // Model fallback sequence prioritized for quota resilience:
-    // 1. gemini-3.1-flash-lite: lightweight ultra-fast model with maximum quota availability
-    // 2. gemini-flash-latest: high-capacity standard flash model
-    // 3. gemini-3.8-flash: deep reasoning model
-    const requestedModel = params.model || "gemini-3.1-flash-lite";
-    const defaultCandidates = ["gemini-3.1-flash-lite", "gemini-flash-latest", "gemini-3.8-flash"];
+    const requestedModel = mapToActiveModel(params.model);
+    const defaultCandidates = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"];
     const modelCandidates: string[] = [
       requestedModel,
       ...defaultCandidates.filter((m) => m !== requestedModel)
@@ -64,30 +76,68 @@ async function startServer() {
     for (let i = 0; i < modelCandidates.length; i++) {
       const currentModel = modelCandidates[i];
       try {
-        const timeoutLimit = Number(params?.timeoutMs) || 15000;
-        const currentParams = { ...params, model: currentModel };
+        const timeoutLimit = Number(params?.timeoutMs) || 28000;
+        const nextConfig = params?.config ? { ...params.config } : undefined;
+        if (nextConfig) {
+          // Strip deprecated sampling params & unsupported thinkingBudget on Gemini 4 series
+          if (currentModel.startsWith("gemini-4-")) {
+            delete nextConfig.temperature;
+            delete nextConfig.topP;
+            delete nextConfig.topK;
+            delete nextConfig.candidateCount;
+            if (nextConfig.thinkingConfig) {
+              const tc = { ...nextConfig.thinkingConfig };
+              delete tc.thinkingBudget;
+              if (tc.thinkingLevel === ThinkingLevel.MINIMAL) {
+                tc.thinkingLevel = ThinkingLevel.LOW;
+              }
+              nextConfig.thinkingConfig = tc;
+            }
+          } else if (currentModel === "gemini-3.1-flash-lite" && nextConfig.thinkingConfig) {
+            // Avoid incompatible XHIGH thinkingLevel when falling back to flash-lite
+            delete nextConfig.thinkingConfig;
+          }
+        }
+        const currentParams = { ...params, model: currentModel, ...(nextConfig ? { config: nextConfig } : {}) };
         delete currentParams.timeoutMs;
+
+        let timer: ReturnType<typeof setTimeout> | undefined;
         const result = await Promise.race([
           ai.models.generateContent(currentParams),
-          new Promise<never>((_, reject) => 
-            setTimeout(() => reject(new Error(`Timeout on model ${currentModel}`)), timeoutLimit)
-          )
-        ]);
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`Timeout on model ${currentModel} after ${timeoutLimit}ms`)),
+              timeoutLimit
+            );
+          })
+        ]).finally(() => {
+          if (timer) clearTimeout(timer);
+        });
         return result;
       } catch (error: any) {
         lastError = error;
-        const errMsg = (error?.message || "").toLowerCase();
-        console.log(`[AI Fallback] Candidate ${currentModel} encountered condition (${error?.status || error?.code || 'switching'}), testing next candidate...`);
-        
-        // If quota exhausted or transient 503, brief pause then proceed to next candidate
-        if (errMsg.includes("503") || errMsg.includes("demand") || errMsg.includes("unavailable") || errMsg.includes("quota") || errMsg.includes("resource_exhausted")) {
-          await new Promise((r) => setTimeout(r, 100));
+        const errStatus = Number(error?.status || error?.code || 0);
+        const errMsg = String(error?.message || "").toLowerCase();
+        console.warn(`[AI Fallback] Candidate ${currentModel} failed (${errStatus || 'err'}): ${error?.message || error}`);
+
+        // Do not mask invalid/missing API key errors with pointless fallback retries
+        if (
+          errStatus === 403 ||
+          errMsg.includes("api_key_invalid") ||
+          errMsg.includes("permission_denied") ||
+          errMsg.includes("api key not valid")
+        ) {
+          throw error;
         }
-        continue;
+
+        if (i < modelCandidates.length - 1) {
+          const delayMs = errStatus === 429 || errStatus === 503 ? 450 * (i + 1) : 150;
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
       }
     }
 
-    throw lastError || new Error("Layanan AI sedang mengalami lonjakan permintaan. Sistem beralih ke engine cadangan.");
+    throw lastError || new Error("Layanan AI sedang sibuk. Silakan coba beberapa saat lagi.");
   };
 
 
@@ -2158,17 +2208,137 @@ Jika hari tidak tertera per baris melainkan kolom per hari (tabel matriks), urai
     }
   });
 
-  // API 3b: Auto-Grade Offline Worksheet / Answer Sheet Photo against Teacher Answer Key
-  app.post("/api/grade-offline-photo", upload.single("file"), async (req, res) => {
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
+  // Helper: parse AI JSON safely including recovery if a long items array got cut off mid-stream
+  const parseOfflineGraderJson = (raw: string): any | null => {
+    const cleaned = String(raw || "")
+      .replace(/```(?:json)?/gi, "")
+      .replace(/```/g, "")
+      .trim();
+    if (!cleaned) return null;
+
     try {
+      return JSON.parse(cleaned);
+    } catch {
+      // Try extracting outermost JSON object
+      const match = cleaned.match(/\{[\s\S]*\}/);
+      if (match) {
+        try {
+          return JSON.parse(match[0]);
+        } catch {
+          // continue to salvage
+        }
+      }
+    }
+
+    // Truncated array salvage: keep every complete item object inside `"items": [ ...`
+    const itemsKeyIdx = cleaned.indexOf('"items"');
+    if (itemsKeyIdx !== -1) {
+      const arrStart = cleaned.indexOf("[", itemsKeyIdx);
+      if (arrStart !== -1) {
+        const prefix = cleaned.slice(0, arrStart + 1);
+        const body = cleaned.slice(arrStart + 1);
+        const recoveredObjects: any[] = [];
+        let depth = 0;
+        let inStr = false;
+        let escaped = false;
+        let objStart = -1;
+
+        for (let i = 0; i < body.length; i++) {
+          const ch = body[i];
+          if (escaped) {
+            escaped = false;
+            continue;
+          }
+          if (ch === "\\") {
+            escaped = true;
+            continue;
+          }
+          if (ch === '"') {
+            inStr = !inStr;
+            continue;
+          }
+          if (inStr) continue;
+          if (ch === "{") {
+            if (depth === 0) objStart = i;
+            depth++;
+          } else if (ch === "}") {
+            depth--;
+            if (depth === 0 && objStart !== -1) {
+              const slice = body.slice(objStart, i + 1);
+              try {
+                recoveredObjects.push(JSON.parse(slice));
+              } catch {
+                // skip malformed slice
+              }
+              objStart = -1;
+            }
+          }
+        }
+
+        if (recoveredObjects.length > 0) {
+          try {
+            const headerObj = JSON.parse(`${prefix}]}`);
+            return { ...headerObj, items: recoveredObjects };
+          } catch {
+            return {
+              isPhotoAcceptable: true,
+              qualityStatus: "good",
+              qualityIssues: [],
+              qualityFeedback: "Sebagian respons dipulihkan; mohon verifikasi nomor yang ditandai.",
+              overallNotes: "",
+              items: recoveredObjects
+            };
+          }
+        }
+      }
+    }
+
+    return null;
+  };
+
+  // API 3b: Auto-Grade Offline Worksheet / Answer Sheet Photo against Teacher Answer Key
+  app.post("/api/grade-offline-photo", (req, res, next) => {
+    // Allow both multipart/form-data (file upload) and application/json (base64 fallback for mobile proxies/WebViews)
+    if (req.is("multipart/form-data")) {
+      upload.single("file")(req, res, (err: any) => {
+        if (err) {
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          const isSizeErr = err?.code === "LIMIT_FILE_SIZE";
+          return res.status(isSizeErr ? 413 : 400).json({
+            success: false,
+            error: isSizeErr
+              ? "Ukuran foto terlalu besar (maksimal 25 MB). Kompres atau ambil ulang foto dengan resolusi standar."
+              : `Gagal membaca unggahan foto: ${err?.message || "format multipart tidak valid."}`
+          });
+        }
+        next();
+      });
+    } else {
+      next();
+    }
+  }, async (req, res) => {
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+
+    try {
+      const ALLOWED_MIME_TYPES = new Set([
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/heic",
+        "image/heif",
+        "application/pdf"
+      ]);
+      const MAX_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MB decoded cap
+
       let fileBuffer: Buffer | null = null;
       let mimeType = "image/jpeg";
 
       if (req.file) {
         fileBuffer = req.file.buffer;
-        mimeType = req.file.mimetype || "image/jpeg";
-        if (mimeType === "application/octet-stream") {
+        mimeType = String(req.file.mimetype || "image/jpeg").toLowerCase().trim();
+        if (mimeType === "image/jpg") mimeType = "image/jpeg";
+        if (mimeType === "application/octet-stream" || !mimeType) {
           const name = (req.file.originalname || "").toLowerCase();
           if (name.endsWith(".png")) mimeType = "image/png";
           else if (name.endsWith(".webp")) mimeType = "image/webp";
@@ -2176,22 +2346,39 @@ Jika hari tidak tertera per baris melainkan kolom per hari (tabel matriks), urai
           else if (name.endsWith(".pdf")) mimeType = "application/pdf";
           else mimeType = "image/jpeg";
         }
-      } else if (req.body?.imageBase64) {
-        let cleanBase64 = String(req.body.imageBase64);
+      } else if (req.body?.imageBase64 && typeof req.body.imageBase64 === "string") {
+        let cleanBase64 = req.body.imageBase64.trim();
         if (cleanBase64.includes("base64,")) {
-          const header = cleanBase64.split("base64,")[0];
-          const mimeMatch = header.match(/data:([^;]+);/);
-          if (mimeMatch) mimeType = mimeMatch[1];
-          cleanBase64 = cleanBase64.split("base64,")[1];
+          const [header, payload] = cleanBase64.split("base64,");
+          const mimeMatch = header.match(/data:([^;]+);/i);
+          if (mimeMatch) mimeType = mimeMatch[1].toLowerCase().trim();
+          cleanBase64 = payload || "";
         }
+        if (req.body.mimeType && typeof req.body.mimeType === "string") {
+          mimeType = req.body.mimeType.toLowerCase().trim();
+        }
+        if (mimeType === "image/jpg") mimeType = "image/jpeg";
         fileBuffer = Buffer.from(cleanBase64.trim(), "base64");
-        if (req.body.mimeType) mimeType = String(req.body.mimeType);
       }
 
       if (!fileBuffer || fileBuffer.length === 0) {
         return res.status(400).json({
           success: false,
           error: "Foto lembar jawaban siswa wajib diunggah terlebih dahulu."
+        });
+      }
+
+      if (fileBuffer.length > MAX_IMAGE_BYTES) {
+        return res.status(413).json({
+          success: false,
+          error: "Ukuran berkas foto melebihi batas 20 MB. Silakan gunakan foto dengan ukuran lebih kecil."
+        });
+      }
+
+      if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+        return res.status(400).json({
+          success: false,
+          error: "Format berkas tidak didukung. Gunakan foto JPG, PNG, WebP, HEIC, atau PDF."
         });
       }
 
@@ -2211,78 +2398,127 @@ Jika hari tidak tertera per baris melainkan kolom per hari (tabel matriks), urai
         });
       }
 
-      const normalizedKey = rawAnswerKey.map((item: any, idx: number) => ({
-        number: Number(item.number) || idx + 1,
-        type: item.type === "essay" ? "essay" : "multiple_choice",
-        correctAnswer: String(item.correctAnswer || "").trim(),
-        points: Number(item.points) > 0 ? Number(item.points) : (item.type === "essay" ? 10 : 1),
-        notes: String(item.notes || "").trim()
-      }));
+      if (rawAnswerKey.length > 100) {
+        return res.status(400).json({
+          success: false,
+          error: "Jumlah soal maksimal adalah 100 butir per lembar penilaian."
+        });
+      }
 
-      const subject = String(req.body?.subject || "").trim();
-      const title = String(req.body?.title || "").trim();
-      const assessmentCategory = String(req.body?.assessmentCategory || "").trim();
-      const assessmentDate = String(req.body?.assessmentDate || "").trim();
+      const normalizedKey = rawAnswerKey.map((item: any, idx: number) => {
+        const parsedNum = Number(item?.number);
+        const parsedPts = Number(item?.points);
+        const isEssay = item?.type === "essay";
+        const safePts =
+          Number.isFinite(parsedPts) && parsedPts > 0
+            ? Math.min(1000, Math.max(0.1, parsedPts))
+            : isEssay
+              ? 10
+              : 1;
+        return {
+          number: Number.isFinite(parsedNum) && parsedNum > 0 ? Math.round(parsedNum) : idx + 1,
+          type: (isEssay ? "essay" : "multiple_choice") as "multiple_choice" | "essay",
+          correctAnswer: String(item?.correctAnswer || "").trim().slice(0, 500),
+          points: safePts,
+          notes: String(item?.notes || "").trim().slice(0, 400)
+        };
+      });
 
-      const keyDescription = normalizedKey
-        .map((k) => {
-          const typeLabel = k.type === "multiple_choice" ? "Pilihan Ganda (A-E)" : "Isian/Uraian";
-          const notePart = k.notes ? ` | Catatan/Rubrik: ${k.notes}` : "";
-          return `- No. ${k.number} (${typeLabel}, Bobot Maks ${k.points} poin): Kunci = "${k.correctAnswer}"${notePart}`;
+      const subject = String(req.body?.subject || "").trim().slice(0, 150);
+      const title = String(req.body?.title || "").trim().slice(0, 150);
+      const assessmentCategory = String(req.body?.assessmentCategory || "").trim().slice(0, 60);
+      const assessmentDate = String(req.body?.assessmentDate || "").trim().slice(0, 40);
+      const skipQualityCheck =
+        req.body?.skipQualityCheck === true ||
+        String(req.body?.skipQualityCheck || "").toLowerCase() === "true";
+
+      const sheetFirstNum = Number(req.body?.sheetFirstNumber) || normalizedKey[0].number;
+      const sheetLastNum =
+        Number(req.body?.sheetLastNumber) || normalizedKey[normalizedKey.length - 1].number;
+
+      const mcqKeys = normalizedKey.filter((k) => k.type === "multiple_choice");
+      const essayKeys = normalizedKey.filter((k) => k.type === "essay");
+
+      // IMPORTANT FOR ACCURACY: Do NOT leak multiple-choice answer keys into the vision prompt
+      // to eliminate confirmation bias. Server deterministically grades PG answers against the key.
+      const targetListDescription = [
+        mcqKeys.length > 0
+          ? `PILIHAN GANDA (opsi A–E, baca tanda visual murni tanpa menebak): Nomor ${mcqKeys.map((k) => k.number).join(", ")}`
+          : "",
+        ...essayKeys.map((k) => {
+          const notePart = k.notes ? ` | Rubrik: ${k.notes}` : "";
+          return `ISIAN/URAIAN No. ${k.number} (Bobot maks ${k.points} poin) — Kunci referensi: "${k.correctAnswer}"${notePart}`;
         })
+      ]
+        .filter(Boolean)
         .join("\n");
 
       const ai = getAi();
       const base64Data = fileBuffer.toString("base64");
 
-      const promptText = `Anda adalah sistem OMR & Koreksi Lembar Jawaban Offline Berbasis Visi Komputer yang SANGAT TELITI, OBJEKTIF, dan ANTI-MENEBAK untuk sekolah di Indonesia.
-${title ? `Judul Penilaian: ${title}` : ""}
-${subject ? `Mata Pelajaran: ${subject}` : ""}
-${assessmentCategory ? `Kategori: ${assessmentCategory}` : ""}
-${assessmentDate ? `Tanggal Penilaian: ${assessmentDate}` : ""}
+      const promptText = `Anda adalah sistem OMR & Koreksi Lembar Jawaban Offline berbasis visi komputer yang SANGAT TELITI, OBJEKTIF, dan ANTI-MENEBAK untuk sekolah/madrasah di Indonesia.
+${title ? `Judul: ${title}` : ""}${subject ? ` | Mapel: ${subject}` : ""}${assessmentCategory ? ` | Jenis: ${assessmentCategory}` : ""}${assessmentDate ? ` | Tanggal: ${assessmentDate}` : ""}
 
-ATURAN IDENTITAS (WAJIB DIPATUHI):
-- JANGAN membaca, mengekstrak, atau menentukan nama siswa dari foto lembar jawaban. Identitas siswa telah ditetapkan secara resmi oleh guru di sistem. Fokus 100% hanya pada pemeriksaan kualitas foto, pembacaan tanda jawaban per nomor, dan lokasi potongan foto bukti.
+ATURAN IDENTITAS (WAJIB):
+- JANGAN membaca/mengekstrak nama siswa dari foto. Fokus 100% pada kualitas foto dan pembacaan tanda jawaban per nomor.
 
-KUNCI JAWABAN RESMI DARI GURU:
-${keyDescription}
+DAFTAR NOMOR YANG HARUS DIBACA PADA PERMINTAAN INI (${normalizedKey.length} butir):
+${targetListDescription}
 
-TAHAP 1 — PEMERIKSAAN KUALITAS FOTO:
-Periksa kelayakan foto terlebih dahulu sebelum menilai jawaban:
-1. Kejelasan/ketajaman: Apakah tanda jawaban & nomor soal terbaca jelas atau buram/blur?
-2. Kelengkapan bidang (tidak terpotong): Apakah seluruh area jawaban dari nomor ${normalizedKey[0].number} sampai ${normalizedKey[normalizedKey.length - 1].number} masuk dalam bingkai foto dan tidak terpotong di tepi?
-3. Pencahayaan: Apakah cahaya cukup terang dan merata (tidak terlalu gelap, tidak silau/bayangan pekat yang menutupi tanda)?
-4. Posisi/Sudut: Apakah foto diambil cukup tegak lurus dari atas sehingga baris soal tidak terlalu miring/terdistorsi parah?
-Isi:
-- 'isPhotoAcceptable': false JIKA foto tidak layak dikoreksi (buram parah, bagian nomor soal terpotong, pencahayaan terlalu gelap hingga tanda tak terlihat, atau sudut sangat miring). Isi true JIKA foto cukup jelas dan layak untuk dibaca.
-- 'qualityStatus': salah satu dari 'good', 'blurry', 'cropped', 'too_dark', atau 'tilted'.
-- 'qualityIssues': array daftar masalah spesifik dalam Bahasa Indonesia (kosong [] jika 'good').
-- 'qualityFeedback': ringkasan singkat kondisi kualitas foto dalam Bahasa Indonesia.
+${skipQualityCheck
+  ? `TAHAP 1 — KUALITAS FOTO:
+- Kualitas foto sudah dinyatakan LAYAK pada tahap sebelumnya. Tetap set 'isPhotoAcceptable': true, 'qualityStatus': 'good', 'qualityIssues': [], 'qualityFeedback': 'Foto layak dikoreksi.' lalu langsung baca seluruh nomor target di atas.`
+  : `TAHAP 1 — PEMERIKSAAN KUALITAS FOTO (REALISTIS UNTUK FOTO HP GURU):
+Periksa apakah area jawaban untuk nomor ${sheetFirstNum} s.d. ${sheetLastNum} dapat dibaca:
+- Set 'isPhotoAcceptable': false HANYA jika foto BENAR-BENAR tidak layak dibaca: (a) buram parah sehingga huruf/tanda X tidak bisa dibedakan, (b) kolom/nomor soal ${sheetFirstNum}–${sheetLastNum} terpotong keluar bingkai foto, (c) terlalu gelap atau silau pekat hingga tanda tertutup, (d) sudut sangat miring/terbalik ekstrem (>35°), atau (e) gambar berupa screenshot UI HP yang terlalu kecil/buram.
+- JANGAN menolak foto normal kamera HP guru hanya karena lembar jawaban diletakkan di atas tumpukan kertas lain, ada bayangan meja tipis, pencahayaan ruangan biasa, atau sedikit kemiringan perspektif ringan selama kotak nomor & tanda jawaban masih terbaca jelas.
+- Isi 'qualityStatus' dengan salah satu: 'good', 'blurry', 'cropped', 'too_dark', atau 'tilted'.
+- Jika 'isPhotoAcceptable' = false, kembalikan 'items': [].`}
 
-TAHAP 2 — DETEKSI JAWABAN PER NOMOR (TANPA MENEBAK):
-Jika foto layak ('isPhotoAcceptable' = true), periksa nomor ${normalizedKey[0].number} hingga ${normalizedKey[normalizedKey.length - 1].number}.
-Untuk Pilihan Ganda (opsi A, B, C, D, dan E) dengan tanda silang (X), lingkaran (O), atau tanda jelas lainnya, patuhi aturan ketat berikut:
-1. PEMBATALAN JAWABAN YANG JELAS ('corrected'):
-   - Jika suatu opsi (misal A) dicoret dengan garis pembatalan yang jelas lalu opsi lain (misal B) dilingkari/disilang dengan jelas => A dibatalkan, B menjadi jawaban akhir. Set 'detectionStatus' = 'corrected', 'detectedAnswer' = 'B', 'needsVerification' = false (kecuali coretannya agak samar, maka 'needsVerification' = true).
-   - Jika tanda jawaban ditimpa tanda sama dengan ('=') yang jelas sebagai pembatalan, lalu ada tanda jawaban pengganti yang jelas => kenali tanda '=' tersebut sebagai pembatalan, dan gunakan jawaban penggantinya ('detectionStatus' = 'corrected').
-2. JAWABAN GANDA ('multiple_answers'):
-   - Jika terdapat DUA ATAU LEBIH opsi yang sama-sama ditandai jelas TANPA ada pembatalan/coretan/tanda '=' yang jelas => WAJIB set 'detectionStatus' = 'multiple_answers', 'detectedAnswer' = 'GANDA', 'needsVerification' = true, 'confidence' = 'low'. JANGAN memilih salah satu!
-3. TANDA TIDAK JELAS / MERAGUKAN ('unclear'):
-   - Jika tanda sangat tipis, terhapus setengah, coretan tidak jelas mana yang dibatalkan, tertutup bayangan lokal, atau meragukan => JANGAN PERNAH MENEBAK! Set 'detectionStatus' = 'unclear', 'detectedAnswer' = 'TIDAK_JELAS', 'needsVerification' = true, 'confidence' = 'low'.
-4. JAWABAN KOSONG ('empty'):
-   - Jika sama sekali tidak ada tanda pada opsi A-E maupun tulisan tangan => set 'detectionStatus' = 'empty', 'detectedAnswer' = 'KOSONG', 'needsVerification' = false.
-5. JAWABAN TUNGGAL JELAS ('clear'):
-   - Jika hanya ada satu tanda silang/lingkaran yang bersih & tegas pada A/B/C/D/E => 'detectionStatus' = 'clear', 'detectedAnswer' = huruf tunggal ('A'/'B'/'C'/'D'/'E'), 'needsVerification' = false.
-6. BUKTI POTONGAN FOTO ('bbox'):
-   - Untuk SETIAP nomor soal, berikan koordinat kotak pembatas 'bbox': { ymin, xmin, ymax, xmax } dengan skala bilangan bulat 0 sampai 1000 (relatif terhadap lebar & tinggi gambar) yang melingkupi nomor soal beserta pilihan jawaban / tulisan jawaban siswa untuk nomor tersebut agar aplikasi dapat memotong potongan foto sebagai bukti visual bagi guru.
+TAHAP 2 — DETEKSI TANDA JAWABAN PER NOMOR (TANPA MENEBAK):
+- Perhatikan tata letak tabel lembar jawaban terlebih dahulu! Lembar PAS/UAS Indonesia sering tersusun dalam beberapa kolom vertikal berdampingan (mis. 4 kolom: 1–10, 11–20, 21–30, 31–40 dengan kotak [No | A | B | C | D] atau [No | A | B | C | D | E]). Telusuri tiap nomor pada kolom & baris yang TEPAT agar tidak bergeser atau tertukar kolom.
+- Periksa SEMUA opsi (A, B, C, D, E) pada baris nomor tersebut sebelum memutuskan:
+  1. TUNGGAL JELAS ('clear'): Satu tanda silang (X), lingkaran (O), centang, atau arsiran tegas pada satu opsi -> detectedAnswer = 'A'/'B'/'C'/'D'/'E', needsVerification = false, confidence = 'high'.
+  2. PERUBAHAN/PEMBATALAN JAWABAN ('corrected'):
+     - Opsi lama dicoret/diblok lalu opsi lain disilang (X) / dilingkari (O) dengan jelas -> opsi lama dibatalkan, detectedAnswer = opsi pengganti.
+     - Tanda X ditimpa tanda sama dengan ('=') yang jelas sebagai pembatalan, lalu opsi lain diberi tanda jelas -> detectedAnswer = opsi pengganti.
+     - Jika pembatalannya sangat tegas: needsVerification = false; jika agak samar/tipis: needsVerification = true, confidence = 'medium'.
+  3. JAWABAN GANDA ('multiple_answers'): DUA atau lebih opsi sama-sama bertanda jelas TANPA pembatalan/coretan/tanda '=' yang jelas -> detectedAnswer = 'GANDA', needsVerification = true, confidence = 'low'. DILARANG memilih salah satu!
+  4. TIDAK JELAS / MERAGUKAN ('unclear'): Tanda terlalu tipis, setengah terhapus, coretan membingungkan, atau tertutup bayangan -> DILARANG MENEBAK! detectedAnswer = 'TIDAK_JELAS', needsVerification = true, confidence = 'low'.
+  5. KOSONG ('empty'): Tidak ada tanda sama sekali pada baris tersebut -> detectedAnswer = 'KOSONG', needsVerification = false, confidence = 'high'.
+- Untuk setiap nomor, isi 'bbox': { ymin, xmin, ymax, xmax } (integer 0–1000 relatif terhadap tinggi & lebar gambar) melingkupi nomor soal beserta seluruh opsi A–E / area tulisan nomor tersebut.
+- Untuk soal Uraian/Isian: transkripsikan jawaban tulisan tangan siswa apa adanya (atau 'KOSONG' / 'TIDAK_JELAS'), dan isi 'earnedPoints' (0 s.d. bobot maks) serta 'isCorrect'.
+- Jaga teks 'rawMarksObserved' dan 'feedback' RINGKAS (maksimal 12 kata per nomor) agar respons cepat dan akurat.
+- Wajib kembalikan TEPAT ${normalizedKey.length} item untuk nomor: ${normalizedKey.map((k) => k.number).join(", ")}.`;
 
-Untuk soal Isian/Uraian ('essay'): transkripsikan teks jawaban siswa secara akurat apa adanya (atau 'KOSONG' jika kosong, 'TIDAK_JELAS' + 'needsVerification: true' jika tulisan tak terbaca).
+      const itemProperties: Record<string, any> = {
+        number: { type: Type.INTEGER },
+        rawMarksObserved: { type: Type.STRING },
+        detectedAnswer: { type: Type.STRING },
+        detectionStatus: { type: Type.STRING },
+        needsVerification: { type: Type.BOOLEAN },
+        confidence: { type: Type.STRING },
+        feedback: { type: Type.STRING },
+        bbox: {
+          type: Type.OBJECT,
+          properties: {
+            ymin: { type: Type.INTEGER },
+            xmin: { type: Type.INTEGER },
+            ymax: { type: Type.INTEGER },
+            xmax: { type: Type.INTEGER }
+          },
+          required: ["ymin", "xmin", "ymax", "xmax"]
+        }
+      };
 
-Kembalikan HANYA JSON sesuai skema.`;
+      if (essayKeys.length > 0) {
+        itemProperties.isCorrect = { type: Type.BOOLEAN };
+        itemProperties.earnedPoints = { type: Type.NUMBER };
+      }
 
       const response: any = await callGeminiWithRetry(ai, {
         model: "gemini-4-hydrogen",
-        timeoutMs: 35000,
+        timeoutMs: 24000,
         contents: {
           parts: [
             {
@@ -2297,6 +2533,9 @@ Kembalikan HANYA JSON sesuai skema.`;
           ]
         },
         config: {
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.LOW
+          },
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
@@ -2313,27 +2552,7 @@ Kembalikan HANYA JSON sesuai skema.`;
                 type: Type.ARRAY,
                 items: {
                   type: Type.OBJECT,
-                  properties: {
-                    number: { type: Type.NUMBER },
-                    rawMarksObserved: { type: Type.STRING },
-                    detectedAnswer: { type: Type.STRING },
-                    detectionStatus: { type: Type.STRING },
-                    needsVerification: { type: Type.BOOLEAN },
-                    isCorrect: { type: Type.BOOLEAN },
-                    earnedPoints: { type: Type.NUMBER },
-                    confidence: { type: Type.STRING },
-                    feedback: { type: Type.STRING },
-                    bbox: {
-                      type: Type.OBJECT,
-                      properties: {
-                        ymin: { type: Type.NUMBER },
-                        xmin: { type: Type.NUMBER },
-                        ymax: { type: Type.NUMBER },
-                        xmax: { type: Type.NUMBER }
-                      },
-                      required: ["ymin", "xmin", "ymax", "xmax"]
-                    }
-                  },
+                  properties: itemProperties,
                   required: [
                     "number",
                     "rawMarksObserved",
@@ -2341,30 +2560,22 @@ Kembalikan HANYA JSON sesuai skema.`;
                     "detectionStatus",
                     "needsVerification",
                     "confidence",
-                    "feedback",
                     "bbox"
                   ]
                 }
               }
             },
-            required: ["isPhotoAcceptable", "qualityStatus", "qualityIssues", "qualityFeedback", "overallNotes", "items"]
+            required: ["isPhotoAcceptable", "qualityStatus", "qualityIssues", "qualityFeedback", "items"]
           }
         }
       });
 
-      let rawText = (response.text || "").replace(/```(?:json)?/gi, "").replace(/```/g, "").trim();
-      let parsed: any = null;
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        const match = rawText.match(/\{[\s\S]*\}/);
-        if (match) parsed = JSON.parse(match[0]);
-      }
+      const parsed = parseOfflineGraderJson(response?.text || "");
 
       if (!parsed) {
         return res.status(200).json({
           success: false,
-          error: "Sistem belum dapat membaca respons pemeriksaan foto. Silakan unggah ulang foto yang lebih jelas."
+          error: "Sistem belum dapat membaca respons pemeriksaan foto secara lengkap. Silakan coba lagi atau unggah ulang foto yang lebih jelas."
         });
       }
 
@@ -2383,7 +2594,7 @@ Kembalikan HANYA JSON sesuai skema.`;
       const qualityFeedback = String(parsed.qualityFeedback || "").trim();
 
       // Photo quality gate: reject & prompt teacher to retake if unacceptable
-      if (parsed.isPhotoAcceptable === false) {
+      if (!skipQualityCheck && parsed.isPhotoAcceptable === false) {
         return res.json({
           success: true,
           photoRejected: true,
@@ -2408,8 +2619,8 @@ Kembalikan HANYA JSON sesuai skema.`;
       // Deterministic verification & scoring against the teacher's exact answer key
       const aiItemMap = new Map<number, any>();
       parsed.items.forEach((it: any) => {
-        const num = Number(it.number);
-        if (!isNaN(num)) aiItemMap.set(num, it);
+        const num = Number(it?.number);
+        if (Number.isFinite(num)) aiItemMap.set(Math.round(num), it);
       });
 
       let totalEarnedPoints = 0;
@@ -2421,6 +2632,7 @@ Kembalikan HANYA JSON sesuai skema.`;
 
       const gradedItems = normalizedKey.map((keyItem) => {
         const aiItem = aiItemMap.get(keyItem.number) || {};
+        const hasAiEntry = aiItemMap.has(keyItem.number);
         const rawObserved = String(aiItem.rawMarksObserved || "").trim();
         let detected = String(aiItem.detectedAnswer ?? "TIDAK_JELAS").trim();
         const upperDetected = detected.toUpperCase();
@@ -2453,6 +2665,7 @@ Kembalikan HANYA JSON sesuai skema.`;
           upperDetected.includes("DOUBLE");
 
         const isUnclearFlag =
+          !hasAiEntry ||
           detectionStatus === "unclear" ||
           upperDetected === "TIDAK_JELAS" ||
           upperDetected === "TIDAK TERBACA" ||
@@ -2486,9 +2699,8 @@ Kembalikan HANYA JSON sesuai skema.`;
           earnedPoints = 0;
           unansweredCount++;
         } else if (keyItem.type === "multiple_choice") {
-          const letterMatch = upperDetected.match(/\b([A-E])\b/);
+          const letterMatch = upperDetected.match(/\b([A-E])\b/) || upperDetected.match(/^([A-E])[\.\)\s]?$/);
           if (!letterMatch) {
-            // Never guess if no clear single option A-E
             detectionStatus = "unclear";
             detected = "TIDAK_JELAS";
             confidence = "low";
@@ -2517,7 +2729,7 @@ Kembalikan HANYA JSON sesuai skema.`;
           // Essay / short answer: semantic AI scoring clamped strictly to [0, keyItem.points]
           if (confidence === "low") needsVerification = true;
           const rawPts = Number(aiItem.earnedPoints);
-          const clampedPts = isNaN(rawPts)
+          const clampedPts = !Number.isFinite(rawPts)
             ? aiItem.isCorrect
               ? keyItem.points
               : 0
@@ -2535,7 +2747,7 @@ Kembalikan HANYA JSON sesuai skema.`;
         const rawBbox = aiItem.bbox || {};
         const clampCoord = (val: any, fallback: number) => {
           const n = Number(val);
-          if (isNaN(n)) return fallback;
+          if (!Number.isFinite(n)) return fallback;
           return Math.min(1000, Math.max(0, Math.round(n)));
         };
         const bbox = {
@@ -2544,8 +2756,8 @@ Kembalikan HANYA JSON sesuai skema.`;
           ymax: clampCoord(rawBbox.ymax, 1000),
           xmax: clampCoord(rawBbox.xmax, 1000)
         };
-        if (bbox.ymax <= bbox.ymin) bbox.ymax = Math.min(1000, bbox.ymin + 80);
-        if (bbox.xmax <= bbox.xmin) bbox.xmax = Math.min(1000, bbox.xmin + 200);
+        if (bbox.ymax <= bbox.ymin) bbox.ymax = Math.min(1000, bbox.ymin + 40);
+        if (bbox.xmax <= bbox.xmin) bbox.xmax = Math.min(1000, bbox.xmin + 140);
 
         return {
           number: keyItem.number,
@@ -2554,13 +2766,17 @@ Kembalikan HANYA JSON sesuai skema.`;
           maxPoints: keyItem.points,
           rawMarksObserved:
             rawObserved ||
-            (detectionStatus === "empty"
-              ? "Tidak ada tanda jawaban."
-              : detectionStatus === "multiple_answers"
-                ? "Terdeteksi lebih dari satu jawaban tanpa pembatalan."
-                : detectionStatus === "unclear"
-                  ? "Tanda kurang jelas / meragukan."
-                  : `Terbaca pilihan ${detected}`),
+            (!hasAiEntry
+              ? "Nomor belum terbaca penuh — perlu diperiksa guru."
+              : detectionStatus === "empty"
+                ? "Tidak ada tanda jawaban."
+                : detectionStatus === "multiple_answers"
+                  ? "Terdeteksi lebih dari satu jawaban tanpa pembatalan."
+                  : detectionStatus === "unclear"
+                    ? "Tanda kurang jelas / meragukan."
+                    : detectionStatus === "corrected"
+                      ? `Perubahan jawaban terbaca ke ${detected}.`
+                      : `Terbaca pilihan ${detected}.`),
           detectedAnswer: detected,
           detectionStatus,
           needsVerification,
@@ -2573,9 +2789,11 @@ Kembalikan HANYA JSON sesuai skema.`;
             String(aiItem.feedback || "").trim() ||
             (needsVerification
               ? "Tanda meragukan/ganda — wajib diperiksa guru sebelum difinalisasi."
-              : isCorrect
-                ? "Sesuai kunci jawaban guru."
-                : "Belum sesuai kunci jawaban.")
+              : detectionStatus === "empty"
+                ? "Tidak dijawab (kosong)."
+                : isCorrect
+                  ? "Sesuai kunci jawaban guru."
+                  : `Belum sesuai kunci (Kunci: ${keyItem.correctAnswer}).`)
         };
       });
 
@@ -2604,10 +2822,39 @@ Kembalikan HANYA JSON sesuai skema.`;
       });
     } catch (error: any) {
       console.error("[Grade Offline Photo Error]:", error);
-      return res.status(500).json({
-        success: false,
-        error: error?.message || "Gagal memproses koreksi foto lembar jawaban."
-      });
+      const errStatus = Number(error?.status || error?.code || 0);
+      const errMsgLower = String(error?.message || "").toLowerCase();
+
+      let httpStatus = 500;
+      let userMessage = "Gagal memproses koreksi foto lembar jawaban. Silakan coba lagi.";
+
+      if (errMsgLower.includes("gemini_api_key is missing")) {
+        httpStatus = 500;
+        userMessage = "Layanan koreksi AI belum aktif (GEMINI_API_KEY belum terpasang di Settings > Secrets).";
+      } else if (
+        errStatus === 403 ||
+        errMsgLower.includes("permission_denied") ||
+        errMsgLower.includes("api_key_invalid") ||
+        errMsgLower.includes("api key not valid")
+      ) {
+        httpStatus = 403;
+        userMessage = "Akses API koreksi AI ditolak atau API key tidak valid. Periksa pengaturan key di Settings > Secrets.";
+      } else if (errStatus === 429 || errMsgLower.includes("resource_exhausted") || errMsgLower.includes("quota")) {
+        httpStatus = 429;
+        userMessage = "Kuota permintaan AI sementara penuh. Tunggu beberapa detik lalu coba koreksi ulang (atau pilih API key berbayar di Settings > Secrets).";
+      } else if (errMsgLower.includes("timeout")) {
+        httpStatus = 504;
+        userMessage = "Waktu analisis foto habis karena lembar soal cukup padat. Silakan tekan ulang tombol koreksi.";
+      } else if (error?.message) {
+        userMessage = `Gagal memproses koreksi foto: ${String(error.message).slice(0, 180)}`;
+      }
+
+      if (!res.headersSent) {
+        return res.status(httpStatus).json({
+          success: false,
+          error: userMessage
+        });
+      }
     }
   });
 
@@ -2722,14 +2969,21 @@ Kembalikan HANYA JSON sesuai skema.`;
 
   // Explicit 404 for unhandled API routes so they NEVER fall through to Vite SPA HTML
   app.all("/api/*", (req, res) => {
-    res.status(404).json({ error: `API route not found: ${req.method} ${req.path}` });
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.status(404).json({ success: false, error: `API route not found: ${req.method} ${req.path}` });
   });
 
   // Global API error handler (catches multer errors, body parser errors, etc.)
   app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (req.path.startsWith("/api/")) {
       console.error("API error:", err);
-      return res.status(err.status || 500).json({ error: err.message || "Terjadi kesalahan internal server." });
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      const status = err?.status || (err?.type === "entity.too.large" ? 413 : 500);
+      const message =
+        status === 413
+          ? "Ukuran foto/data terlalu besar untuk dikirim. Silakan unggah foto dengan resolusi lebih kecil."
+          : err?.message || "Terjadi kesalahan internal server.";
+      return res.status(status).json({ success: false, error: message });
     }
     next(err);
   });
@@ -2753,6 +3007,11 @@ Kembalikan HANYA JSON sesuai skema.`;
   const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });
+
+  // Prevent intermittent 502/empty-response proxy drops caused by Node's 5s default keepAliveTimeout
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+  server.requestTimeout = 180000;
 
   server.on("error", (err: any) => {
     console.error("Server error:", err);

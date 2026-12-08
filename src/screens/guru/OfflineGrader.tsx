@@ -354,6 +354,7 @@ export default function OfflineGrader() {
 
   // Step 4: Hasil Koreksi, Bukti Potongan Foto & Verifikasi
   const [isGrading, setIsGrading] = useState<boolean>(false);
+  const [gradingProgress, setGradingProgress] = useState<string>('');
   const [gradingResult, setGradingResult] = useState<GradingResult | null>(null);
   const [teacherApprovedFinal, setTeacherApprovedFinal] = useState<boolean>(false);
   const [savingGrade, setSavingGrade] = useState<boolean>(false);
@@ -688,6 +689,168 @@ export default function OfflineGrader() {
     e.target.value = '';
   };
 
+  const blobToDataUrl = (blob: Blob): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Gagal membaca berkas foto.'));
+      reader.readAsDataURL(blob);
+    });
+
+  const buildGradingBatches = (items: AnswerKeyItem[]): AnswerKeyItem[][] => {
+    const mcqs = items.filter((it) => it.type === 'multiple_choice');
+    const essays = items.filter((it) => it.type === 'essay');
+    const batches: AnswerKeyItem[][] = [];
+
+    // 10 PG per batch matches standard 10-row vertical OMR columns (1-10, 11-20, 21-30, 31-40)
+    // Keeping batches compact ensures fast (<12s) responses and prevents row/column drift
+    const MCQ_BATCH_SIZE = 10;
+    const ESSAY_BATCH_SIZE = 6;
+
+    if (items.length <= 12 && essays.length <= 3) {
+      return [items];
+    }
+
+    for (let i = 0; i < mcqs.length; i += MCQ_BATCH_SIZE) {
+      batches.push(mcqs.slice(i, i + MCQ_BATCH_SIZE));
+    }
+    for (let i = 0; i < essays.length; i += ESSAY_BATCH_SIZE) {
+      batches.push(essays.slice(i, i + ESSAY_BATCH_SIZE));
+    }
+    return batches.length > 0 ? batches : [items];
+  };
+
+  const requestGradeBatch = async (params: {
+    uploadBlob: Blob;
+    fallbackCompactBlob: Blob | null;
+    fileName: string;
+    mimeType: string;
+    base64DataUrl: string;
+    compactBase64DataUrl: string;
+    batchItems: AnswerKeyItem[];
+    skipQualityCheck: boolean;
+    sheetFirstNumber: number;
+    sheetLastNumber: number;
+  }): Promise<any> => {
+    const attempts: Array<{ mode: 'multipart' | 'json'; compact: boolean }> = [
+      { mode: 'multipart', compact: false },
+      { mode: 'json', compact: false },
+      { mode: 'json', compact: true }
+    ];
+
+    let lastErrorMessage = 'Gagal menghubungi layanan koreksi foto.';
+
+    for (let idx = 0; idx < attempts.length; idx++) {
+      const attempt = attempts[idx];
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 75000);
+
+      try {
+        let res: Response;
+        if (attempt.mode === 'multipart') {
+          const formData = new FormData();
+          const targetBlob =
+            attempt.compact && params.fallbackCompactBlob ? params.fallbackCompactBlob : params.uploadBlob;
+          formData.append('file', targetBlob, params.fileName);
+          formData.append('answerKey', JSON.stringify(params.batchItems));
+          formData.append('subject', effectiveSubject);
+          formData.append('assessmentCategory', assessmentCategory);
+          formData.append('assessmentDate', assessmentDate);
+          formData.append('title', examTitle.trim());
+          formData.append('skipQualityCheck', String(params.skipQualityCheck));
+          formData.append('sheetFirstNumber', String(params.sheetFirstNumber));
+          formData.append('sheetLastNumber', String(params.sheetLastNumber));
+
+          res = await fetch('/api/grade-offline-photo', {
+            method: 'POST',
+            body: formData,
+            signal: controller.signal
+          });
+        } else {
+          const dataUrlToSend =
+            attempt.compact && params.compactBase64DataUrl
+              ? params.compactBase64DataUrl
+              : params.base64DataUrl || (await blobToDataUrl(params.uploadBlob));
+
+          res = await fetch('/api/grade-offline-photo', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json'
+            },
+            body: JSON.stringify({
+              imageBase64: dataUrlToSend,
+              mimeType: params.mimeType,
+              answerKey: params.batchItems,
+              subject: effectiveSubject,
+              assessmentCategory,
+              assessmentDate,
+              title: examTitle.trim(),
+              skipQualityCheck: params.skipQualityCheck,
+              sheetFirstNumber: params.sheetFirstNumber,
+              sheetLastNumber: params.sheetLastNumber
+            }),
+            signal: controller.signal
+          });
+        }
+
+        const rawText = await res.text();
+        const trimmed = rawText.trim();
+
+        let data: any = null;
+        if (trimmed && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
+          try {
+            data = JSON.parse(trimmed);
+          } catch {
+            data = null;
+          }
+        }
+
+        if (data && typeof data === 'object') {
+          if (res.ok && data.success) {
+            return data;
+          }
+          // Known explicit server error — stop retrying for non-transient 4xx validation/auth errors
+          const errText = data.error || `Gagal memproses koreksi foto (kode ${res.status}).`;
+          if (res.status === 400 || res.status === 403 || res.status === 404 || res.status === 429) {
+            throw Object.assign(new Error(errText), { fatal: true });
+          }
+          lastErrorMessage = errText;
+        } else {
+          // Empty body or HTML proxy page (e.g. 502/504/413/static host)
+          if (res.status === 413) {
+            lastErrorMessage = 'Ukuran foto terlalu besar. Mencoba ulang dengan kompresi lebih ringan...';
+          } else if (res.status === 502 || res.status === 503 || res.status === 504) {
+            lastErrorMessage = `Server koreksi sedang sibuk atau waktu tunggu habis (HTTP ${res.status}). Silakan coba ulang.`;
+          } else if (res.status === 404 || res.status === 405 || trimmed.toLowerCase().startsWith('<!doctype')) {
+            lastErrorMessage = 'Endpoint koreksi otomatis tidak aktif pada alamat hosting ini. Pastikan aplikasi dibuka lewat server utama.';
+          } else if (!trimmed) {
+            lastErrorMessage = `Koneksi ke server koreksi terputus tanpa respons (HTTP ${res.status || 'kosong'}). Periksa koneksi internet lalu coba ulang.`;
+          } else {
+            lastErrorMessage = `Respons server tidak dikenali (HTTP ${res.status}). Silakan coba lagi.`;
+          }
+        }
+      } catch (err: any) {
+        if (err?.fatal) {
+          throw err;
+        }
+        if (err?.name === 'AbortError') {
+          lastErrorMessage = 'Waktu tunggu analisis foto habis. Silakan coba ulang dengan foto yang jelas dan koneksi stabil.';
+        } else {
+          lastErrorMessage = err?.message || 'Koneksi ke server terganggu saat mengirim foto.';
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (idx < attempts.length - 1) {
+        await new Promise((r) => setTimeout(r, 600 * (idx + 1)));
+      }
+    }
+
+    throw new Error(lastErrorMessage);
+  };
+
   const handleRunAutoGrade = async () => {
     if (!isReadyToUpload) {
       showToast(`Lengkapi terlebih dahulu: ${missingIdentityRequirements.join(', ')}.`, 'error');
@@ -699,70 +862,207 @@ export default function OfflineGrader() {
     }
 
     setIsGrading(true);
+    setGradingProgress('Menyiapkan & mengoptimalkan foto lembar jawaban...');
     setGradingResult(null);
     setPhotoRejection(null);
     setTeacherApprovedFinal(false);
 
     try {
       let uploadBlob: Blob = selectedFile;
+      let fallbackCompactBlob: Blob | null = null;
       let orientedDataUrl = '';
+      let compactDataUrl = '';
+      let uploadMimeType = selectedFile.type || 'image/jpeg';
 
-      if (selectedFile.type !== 'application/pdf') {
-        const oriented = await generateOrientedImageData(selectedFile, rotationDeg, 1600, 0.9);
-        uploadBlob = oriented.blob;
-        orientedDataUrl = oriented.dataUrl;
-        setOrientedPhotoDataUrl(orientedDataUrl);
+      const isPdf =
+        selectedFile.type === 'application/pdf' ||
+        selectedFile.name.toLowerCase().endsWith('.pdf');
+
+      if (!isPdf) {
+        try {
+          // Sharp resolution for multi-column OMR tables while keeping upload lightweight on mobile 4G
+          let oriented = await generateOrientedImageData(selectedFile, rotationDeg, 1500, 0.86);
+          if (oriented.blob.size > 1.8 * 1024 * 1024) {
+            oriented = await generateOrientedImageData(selectedFile, rotationDeg, 1320, 0.8);
+          }
+          uploadBlob = oriented.blob;
+          orientedDataUrl = oriented.dataUrl;
+          uploadMimeType = 'image/jpeg';
+          setOrientedPhotoDataUrl(orientedDataUrl);
+
+          // Pre-build compact fallback only if retry is needed
+          const compact = await generateOrientedImageData(selectedFile, rotationDeg, 1120, 0.74);
+          fallbackCompactBlob = compact.blob;
+          compactDataUrl = compact.dataUrl;
+        } catch (imgErr) {
+          // Fallback for HEIC / formats browser canvas cannot decode directly
+          if (rotationDeg !== 0) {
+            throw new Error('Browser tidak dapat memutar format foto ini. Gunakan foto JPG/PNG.');
+          }
+          console.warn('Canvas orient fallback to original file:', imgErr);
+          uploadBlob = selectedFile;
+          orientedDataUrl = '';
+        }
       }
 
-      const formData = new FormData();
-      formData.append('file', uploadBlob, selectedFile.name || 'lembar_jawaban.jpg');
-      formData.append('answerKey', JSON.stringify(answerKey));
-      formData.append('subject', effectiveSubject);
-      formData.append('assessmentCategory', assessmentCategory);
-      formData.append('assessmentDate', assessmentDate);
-      formData.append('title', examTitle.trim());
+      const sortedKey = [...answerKey].sort((a, b) => a.number - b.number);
+      const sheetFirstNumber = sortedKey[0]?.number ?? 1;
+      const sheetLastNumber = sortedKey[sortedKey.length - 1]?.number ?? sortedKey.length;
+      const batches = buildGradingBatches(sortedKey);
+      const allItems: GradedItem[] = [];
+      let mergedQualityStatus: QualityStatus = 'good';
+      let mergedQualityIssues: string[] = [];
+      let mergedQualityFeedback = 'Foto jelas, pencahayaan cukup, dan layak dikoreksi.';
+      const mergedNotes: string[] = [];
 
-      const res = await fetch('/api/grade-offline-photo', {
-        method: 'POST',
-        body: formData
+      // Batch 1: verify overall photo quality + grade first batch
+      const firstBatch = batches[0];
+      const firstBatchStart = firstBatch[0]?.number ?? 1;
+      const firstBatchEnd = firstBatch[firstBatch.length - 1]?.number ?? firstBatchStart;
+      setGradingProgress(
+        batches.length === 1
+          ? 'Memeriksa kualitas foto & mendeteksi jawaban...'
+          : `Memeriksa foto & koreksi no. ${firstBatchStart}–${firstBatchEnd} (1/${batches.length})...`
+      );
+
+      const firstData = await requestGradeBatch({
+        uploadBlob,
+        fallbackCompactBlob,
+        fileName: selectedFile.name || 'lembar_jawaban.jpg',
+        mimeType: uploadMimeType,
+        base64DataUrl: orientedDataUrl,
+        compactBase64DataUrl: compactDataUrl,
+        batchItems: firstBatch,
+        skipQualityCheck: false,
+        sheetFirstNumber,
+        sheetLastNumber
       });
-      const data = await res.json();
 
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Gagal memproses koreksi foto.');
-      }
-
-      // Photo quality rejection check
-      if (data.photoRejected) {
+      if (firstData.photoRejected) {
         setPhotoRejection({
-          qualityStatus: data.qualityStatus || 'blurry',
-          qualityIssues: Array.isArray(data.qualityIssues) ? data.qualityIssues : [],
-          qualityFeedback: data.qualityFeedback || 'Foto kurang jelas. Silakan foto ulang.'
+          qualityStatus: firstData.qualityStatus || 'blurry',
+          qualityIssues: Array.isArray(firstData.qualityIssues) ? firstData.qualityIssues : [],
+          qualityFeedback: firstData.qualityFeedback || 'Foto kurang jelas. Silakan foto ulang.'
         });
         showToast('Foto ditolak sistem karena tidak layak dibaca. Silakan ambil foto ulang.', 'error');
         return;
       }
 
-      const rawResult = data.result as GradingResult;
-      // Generate cropped photo evidence snippets per question from oriented image
-      const itemsWithEvidence = orientedDataUrl
-        ? await cropEvidenceThumbnails(orientedDataUrl, rawResult.items)
-        : rawResult.items;
+      const firstRes = firstData.result as GradingResult;
+      if (!firstRes || !Array.isArray(firstRes.items)) {
+        throw new Error(`Hasil koreksi untuk no. ${firstBatchStart}–${firstBatchEnd} tidak lengkap. Silakan coba lagi.`);
+      }
+      mergedQualityStatus = firstRes.qualityStatus || 'good';
+      mergedQualityIssues = Array.isArray(firstRes.qualityIssues) ? firstRes.qualityIssues : [];
+      mergedQualityFeedback = firstRes.qualityFeedback || mergedQualityFeedback;
+      if (firstRes.overallNotes) mergedNotes.push(firstRes.overallNotes);
+      allItems.push(...firstRes.items);
 
-      setGradingResult({
-        ...rawResult,
-        items: itemsWithEvidence
+      // Process remaining batches with gentle concurrency (2 at a time) for speed without flooding quota
+      let completedCount = 1;
+      const remainingBatches = batches.slice(1);
+      for (let i = 0; i < remainingBatches.length; i += 2) {
+        const pair = remainingBatches.slice(i, i + 2);
+        const rangeLabels = pair
+          .map((b) => `${b[0]?.number ?? '?'}–${b[b.length - 1]?.number ?? '?'}`)
+          .join(' & ');
+        setGradingProgress(
+          `Mengoreksi no. ${rangeLabels} (${Math.min(completedCount + pair.length, batches.length)}/${batches.length})...`
+        );
+
+        const pairResults = await Promise.all(
+          pair.map(async (batch) => {
+            const bStart = batch[0]?.number ?? 1;
+            const bEnd = batch[batch.length - 1]?.number ?? bStart;
+            const data = await requestGradeBatch({
+              uploadBlob,
+              fallbackCompactBlob,
+              fileName: selectedFile.name || 'lembar_jawaban.jpg',
+              mimeType: uploadMimeType,
+              base64DataUrl: orientedDataUrl,
+              compactBase64DataUrl: compactDataUrl,
+              batchItems: batch,
+              skipQualityCheck: true,
+              sheetFirstNumber,
+              sheetLastNumber
+            });
+            const batchRes = data.result as GradingResult;
+            if (!batchRes || !Array.isArray(batchRes.items)) {
+              throw new Error(`Hasil koreksi untuk no. ${bStart}–${bEnd} tidak lengkap. Silakan coba lagi.`);
+            }
+            return batchRes;
+          })
+        );
+
+        pairResults.forEach((batchRes) => {
+          if (batchRes.overallNotes) mergedNotes.push(batchRes.overallNotes);
+          allItems.push(...batchRes.items);
+        });
+        completedCount += pair.length;
+      }
+
+      // Restore original order by question number
+      allItems.sort((a, b) => a.number - b.number);
+
+      setGradingProgress('Menyiapkan potongan foto bukti per nomor...');
+      const itemsWithEvidence = orientedDataUrl
+        ? await cropEvidenceThumbnails(orientedDataUrl, allItems)
+        : allItems;
+
+      // Recalculate authoritative combined totals
+      let correctCount = 0;
+      let wrongCount = 0;
+      let unansweredCount = 0;
+      let totalEarnedPoints = 0;
+      let totalMaxPoints = 0;
+      let verificationRequiredCount = 0;
+
+      itemsWithEvidence.forEach((it) => {
+        totalMaxPoints += Number(it.maxPoints) || 0;
+        totalEarnedPoints += Number(it.earnedPoints) || 0;
+        const ans = String(it.detectedAnswer || '').trim().toUpperCase();
+        if (it.needsVerification && !it.verifiedByTeacher) {
+          verificationRequiredCount++;
+        }
+        if (!ans || ans === 'KOSONG') {
+          unansweredCount++;
+        } else if (it.isCorrect) {
+          correctCount++;
+        } else {
+          wrongCount++;
+        }
       });
 
-      const pendingVerif = itemsWithEvidence.filter((it) => it.needsVerification && !it.verifiedByTeacher).length;
-      if (pendingVerif > 0) {
+      const scoreScale100 =
+        totalMaxPoints > 0 ? Math.round((totalEarnedPoints / totalMaxPoints) * 100) : 0;
+
+      const combinedResult: GradingResult = {
+        isPhotoAcceptable: true,
+        qualityStatus: mergedQualityStatus,
+        qualityIssues: mergedQualityIssues,
+        qualityFeedback: mergedQualityFeedback,
+        overallNotes: Array.from(new Set(mergedNotes)).join(' '),
+        totalQuestions: itemsWithEvidence.length,
+        correctCount,
+        wrongCount,
+        unansweredCount,
+        verificationRequiredCount,
+        totalEarnedPoints: Math.round(totalEarnedPoints * 10) / 10,
+        totalMaxPoints: Math.round(totalMaxPoints * 10) / 10,
+        scoreScale100,
+        items: itemsWithEvidence
+      };
+
+      setGradingResult(combinedResult);
+
+      if (verificationRequiredCount > 0) {
         showToast(
-          `Koreksi terbaca (${rawResult.scoreScale100}). Terdapat ${pendingVerif} soal meragukan/ganda yang wajib diverifikasi guru sebelum disimpan.`,
+          `Koreksi terbaca (${scoreScale100}). Terdapat ${verificationRequiredCount} soal meragukan/ganda yang wajib diverifikasi guru sebelum disimpan.`,
           'error'
         );
       } else {
         showToast(
-          `Koreksi otomatis selesai! Skor sementara: ${rawResult.scoreScale100} (${rawResult.correctCount} benar dari ${rawResult.totalQuestions} soal).`,
+          `Koreksi otomatis selesai! Skor sementara: ${scoreScale100} (${correctCount} benar dari ${itemsWithEvidence.length} soal).`,
           'success'
         );
       }
@@ -771,6 +1071,7 @@ export default function OfflineGrader() {
       showToast(err?.message || 'Gagal melakukan koreksi otomatis.', 'error');
     } finally {
       setIsGrading(false);
+      setGradingProgress('');
     }
   };
 
@@ -923,7 +1224,7 @@ export default function OfflineGrader() {
     unverifiedItems.length === 0 &&
     teacherApprovedFinal;
 
-  // Upload original photo to Firebase Storage safely, or compact fallback <= 120KB if Storage blocked
+  // Upload original photo to Firebase Storage safely (with fast timeout), or compact fallback <= 180KB if Storage unavailable
   const persistOriginalPhoto = async (historyDocId: string): Promise<string> => {
     if (!selectedFile || selectedFile.type === 'application/pdf') return '';
     try {
@@ -931,7 +1232,12 @@ export default function OfflineGrader() {
       try {
         const safeClass = selectedClass.replace(/[^a-zA-Z0-9_-]/g, '_');
         const photoRef = ref(storage, `offline_grading_photos/${safeClass}/${historyDocId}.jpg`);
-        await uploadBytes(photoRef, oriented.blob, { contentType: 'image/jpeg' });
+        await Promise.race([
+          uploadBytes(photoRef, oriented.blob, { contentType: 'image/jpeg' }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Storage upload timeout')), 7000)
+          )
+        ]);
         const downloadUrl = await getDownloadURL(photoRef);
         return downloadUrl;
       } catch (storageErr) {
@@ -2050,8 +2356,8 @@ export default function OfflineGrader() {
                       >
                         {isGrading ? (
                           <>
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                            <span>Memeriksa Kualitas Foto & Mendeteksi Jawaban...</span>
+                            <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                            <span>{gradingProgress || 'Memeriksa Kualitas Foto & Mendeteksi Jawaban...'}</span>
                           </>
                         ) : (
                           <>
