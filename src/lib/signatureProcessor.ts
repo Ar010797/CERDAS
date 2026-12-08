@@ -548,16 +548,37 @@ export async function optimizeSchoolImage(
   };
 }
 
+function parseHexRgb(hex?: string): [number, number, number] {
+  const clean = (hex || '#059669').replace('#', '').trim();
+  if (clean.length === 3) {
+    return [
+      parseInt(clean[0] + clean[0], 16) || 5,
+      parseInt(clean[1] + clean[1], 16) || 150,
+      parseInt(clean[2] + clean[2], 16) || 105,
+    ];
+  }
+  if (clean.length === 6) {
+    return [
+      parseInt(clean.slice(0, 2), 16) || 5,
+      parseInt(clean.slice(2, 4), 16) || 150,
+      parseInt(clean.slice(4, 6), 16) || 105,
+    ];
+  }
+  return [5, 150, 105];
+}
+
 /**
- * Buat versi gambar watermark abu-abu halus (grayscale) dengan opacity baked-in jika diperlukan PDF
+ * Buat gambar watermark halus (berwarna asli, diwarnai sesuai hex pilihan, atau abu-abu)
+ * dengan penghapusan latar putih otomatis dan opacity lembut agar aman di belakang teks rapor.
  */
-export async function makeFaintGrayscaleWatermarkDataUrl(
+export async function makeFaintWatermarkDataUrl(
   sourceDataUrl: string,
-  opacity: number
+  opacity: number,
+  options?: { colorMode?: 'original' | 'tinted' | 'grayscale'; tintHex?: string; preserveFullAlpha?: boolean }
 ): Promise<{ dataUrl: string; aspectRatio: number } | null> {
   try {
     const img = await loadImageElement(sourceDataUrl);
-    const maxDim = 480;
+    const maxDim = 520;
     const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
     const w = Math.max(1, Math.round(img.naturalWidth * scale));
     const h = Math.max(1, Math.round(img.naturalHeight * scale));
@@ -572,18 +593,35 @@ export async function makeFaintGrayscaleWatermarkDataUrl(
     ctx.drawImage(img, 0, 0, w, h);
     const id = ctx.getImageData(0, 0, w, h);
     const d = id.data;
-    const safeAlpha = Math.max(0.02, Math.min(0.28, opacity));
+    const safeAlpha = options?.preserveFullAlpha ? 1 : Math.max(0.03, Math.min(0.32, opacity));
+    const colorMode = options?.colorMode || 'original';
+    const [tr, tg, tb] = parseHexRgb(options?.tintHex);
+
     for (let i = 0; i < d.length; i += 4) {
       if (d[i + 3] === 0) continue;
-      const gray = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
-      // Jika piksel putih polos (latar logo JPG non-transparan), jadikan transparan agar tidak menimpa teks
-      if (gray > 246) {
+      const r = d[i];
+      const g = d[i + 1];
+      const b = d[i + 2];
+      // Hapus piksel putih polos (latar logo JPG non-transparan) agar tidak meninggalkan kotak putih
+      if (r > 246 && g > 246 && b > 246) {
         d[i + 3] = 0;
         continue;
       }
-      d[i] = gray;
-      d[i + 1] = gray;
-      d[i + 2] = gray;
+
+      if (colorMode === 'grayscale') {
+        const gray = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+        d[i] = gray;
+        d[i + 1] = gray;
+        d[i + 2] = gray;
+      } else if (colorMode === 'tinted') {
+        // Petakan intensitas gelap gambar ke warna tint yang dipilih guru/admin
+        const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+        const strength = Math.max(0.15, 1 - lum * 0.85);
+        d[i] = Math.round(255 - (255 - tr) * strength);
+        d[i + 1] = Math.round(255 - (255 - tg) * strength);
+        d[i + 2] = Math.round(255 - (255 - tb) * strength);
+      }
+      // Mode 'original': pertahankan warna RGB asli logo dengan transparansi lembut
       d[i + 3] = Math.round(d[i + 3] * safeAlpha);
     }
     ctx.putImageData(id, 0, 0);
@@ -594,4 +632,14 @@ export async function makeFaintGrayscaleWatermarkDataUrl(
   } catch {
     return null;
   }
+}
+
+/**
+ * Alias kompatibel untuk membuat watermark abu-abu halus
+ */
+export async function makeFaintGrayscaleWatermarkDataUrl(
+  sourceDataUrl: string,
+  opacity: number
+): Promise<{ dataUrl: string; aspectRatio: number } | null> {
+  return makeFaintWatermarkDataUrl(sourceDataUrl, opacity, { colorMode: 'grayscale' });
 }

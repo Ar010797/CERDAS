@@ -344,9 +344,48 @@ export default function OfflineGrader() {
   const isAdmin = userData?.role === 'Admin';
 
   // Step 1: Identitas & Jenis Penilaian
-  const [selectedClass, setSelectedClass] = useState<string>(
-    isAdmin ? 'Kelas 1 A' : (userData?.assigned_class || 'Kelas 1 A')
+  const resolveInitialClass = (role?: string | null, assigned?: string | null) => {
+    const clean = String(assigned || '').trim();
+    if (role !== 'Admin' && clean && clean !== 'Semua Kelas' && clean !== 'Guru Mapel') {
+      return clean;
+    }
+    return 'Kelas 1 A';
+  };
+  const [selectedClass, setSelectedClass] = useState<string>(() =>
+    resolveInitialClass(userData?.role, userData?.assigned_class)
   );
+  const classManuallySelectedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (classManuallySelectedRef.current) return;
+    const assigned = String(userData?.assigned_class || '').trim();
+    if (
+      userData?.role === 'Guru' &&
+      assigned &&
+      assigned !== 'Semua Kelas' &&
+      assigned !== 'Guru Mapel' &&
+      assigned !== selectedClass
+    ) {
+      setSelectedClass(assigned);
+    }
+  }, [userData?.role, userData?.assigned_class]);
+
+  const classSelectOptions = useMemo(() => {
+    const base = [...ALL_AVAILABLE_CLASSES];
+    const assigned = String(userData?.assigned_class || '').trim();
+    if (
+      assigned &&
+      assigned !== 'Semua Kelas' &&
+      assigned !== 'Guru Mapel' &&
+      !base.includes(assigned)
+    ) {
+      base.unshift(assigned);
+    }
+    if (selectedClass && !base.includes(selectedClass)) {
+      base.unshift(selectedClass);
+    }
+    return base;
+  }, [userData?.assigned_class, selectedClass]);
   const [students, setStudents] = useState<Student[]>([]);
   const [studentInputMode, setStudentInputMode] = useState<'roster' | 'manual'>('roster');
   const [selectedStudentId, setSelectedStudentId] = useState<string>('');
@@ -385,6 +424,7 @@ export default function OfflineGrader() {
   // Step 4: Hasil Koreksi, Bukti Potongan Foto & Verifikasi
   const [isGrading, setIsGrading] = useState<boolean>(false);
   const [gradingProgress, setGradingProgress] = useState<string>('');
+  const [gradingError, setGradingError] = useState<{ message: string; needsReload?: boolean } | null>(null);
   const [gradingResult, setGradingResult] = useState<GradingResult | null>(null);
   const [teacherApprovedFinal, setTeacherApprovedFinal] = useState<boolean>(false);
   const [savingGrade, setSavingGrade] = useState<boolean>(false);
@@ -446,30 +486,44 @@ export default function OfflineGrader() {
             where('classId', 'in', variants.length > 0 ? variants : [selectedClass])
           );
 
-    const unsubStudents = onSnapshot(qStudents, (snap) => {
-      const list = sortStudentsAlphabetically(
-        snap.docs.map((d) => ({ id: d.id, ...d.data() } as Student))
-      );
-      setStudents(list);
-      if (list.length > 0 && !list.some((s) => s.id === selectedStudentId)) {
-        setSelectedStudentId(list[0].id);
-      } else if (list.length === 0) {
-        setSelectedStudentId('');
-      }
-    });
-
-    const unsubSubjects = onSnapshot(doc(db, 'mata_pelajaran', selectedClass), (docSnap) => {
-      if (docSnap.exists()) {
-        const list = (docSnap.data().subjects || []) as string[];
-        setSubjects(list);
-        if (list.length > 0 && (!selectedSubject || (selectedSubject !== '__custom__' && !list.includes(selectedSubject)))) {
-          setSelectedSubject(list[0]);
+    const unsubStudents = onSnapshot(
+      qStudents,
+      (snap) => {
+        const list = sortStudentsAlphabetically(
+          snap.docs.map((d) => ({ id: d.id, ...d.data() } as Student))
+        );
+        setStudents(list);
+        if (list.length > 0 && !list.some((s) => s.id === selectedStudentId)) {
+          setSelectedStudentId(list[0].id);
+        } else if (list.length === 0) {
+          setSelectedStudentId('');
         }
-      } else {
+      },
+      (err) => {
+        console.warn('Students snapshot warning:', err);
+      }
+    );
+
+    const unsubSubjects = onSnapshot(
+      doc(db, 'mata_pelajaran', selectedClass),
+      (docSnap) => {
+        if (docSnap.exists()) {
+          const list = (docSnap.data().subjects || []) as string[];
+          setSubjects(list);
+          if (list.length > 0 && (!selectedSubject || (selectedSubject !== '__custom__' && !list.includes(selectedSubject)))) {
+            setSelectedSubject(list[0]);
+          }
+        } else {
+          setSubjects([]);
+          if (selectedSubject !== '__custom__') setSelectedSubject('__custom__');
+        }
+      },
+      (err) => {
+        console.warn('Subjects snapshot warning:', err);
         setSubjects([]);
         if (selectedSubject !== '__custom__') setSelectedSubject('__custom__');
       }
-    });
+    );
 
     // Reset tracking kunci saat ganti kelas agar kunci kelas baru dimuat otomatis
     setKeysLoadedForClass('');
@@ -477,13 +531,26 @@ export default function OfflineGrader() {
     keyDirtyRef.current = false;
     lastLoadedKeyContextRef.current = '';
 
-    const qKeys = query(collection(db, 'kunci_jawaban_offline'), where('classId', '==', selectedClass));
-    const unsubKeys = onSnapshot(qKeys, (snap) => {
-      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as SavedAnswerKey));
-      list.sort((a, b) => getTimestampMillis(b.updatedAt) - getTimestampMillis(a.updatedAt));
-      setSavedKeys(list);
-      setKeysLoadedForClass(selectedClass);
-    });
+    const qKeys =
+      variants.length === 1
+        ? query(collection(db, 'kunci_jawaban_offline'), where('classId', '==', variants[0]))
+        : query(
+            collection(db, 'kunci_jawaban_offline'),
+            where('classId', 'in', variants.slice(0, 10))
+          );
+    const unsubKeys = onSnapshot(
+      qKeys,
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as SavedAnswerKey));
+        list.sort((a, b) => getTimestampMillis(b.updatedAt) - getTimestampMillis(a.updatedAt));
+        setSavedKeys(list);
+        setKeysLoadedForClass(selectedClass);
+      },
+      (err) => {
+        console.warn('Saved keys snapshot warning:', err);
+        setKeysLoadedForClass(selectedClass);
+      }
+    );
 
     const qHistory = query(
       collection(db, 'koreksi_foto_offline'),
@@ -926,6 +993,7 @@ export default function OfflineGrader() {
     setRotationDeg(0);
     setGradingResult(null);
     setPhotoRejection(null);
+    setGradingError(null);
     setTeacherApprovedFinal(false);
     e.target.value = '';
   };
@@ -943,12 +1011,14 @@ export default function OfflineGrader() {
     const essays = items.filter((it) => it.type === 'essay');
     const batches: AnswerKeyItem[][] = [];
 
-    // 10 PG per batch matches standard 10-row vertical OMR columns (1-10, 11-20, 21-30, 31-40)
-    // Keeping batches compact ensures fast (<12s) responses and prevents row/column drift
-    const MCQ_BATCH_SIZE = 10;
-    const ESSAY_BATCH_SIZE = 6;
+    // 20 PG per batch (2 standard 10-row OMR columns): 1–20 soal = 1 request, 40 soal = 2 request saja (2x-4x lebih cepat!)
+    const MCQ_BATCH_SIZE = 20;
+    const ESSAY_BATCH_SIZE = 8;
 
-    if (items.length <= 12 && essays.length <= 3) {
+    if (items.length <= 20 && essays.length === 0) {
+      return [items];
+    }
+    if (items.length <= 14 && essays.length <= 3) {
       return [items];
     }
 
@@ -961,37 +1031,69 @@ export default function OfflineGrader() {
     return batches.length > 0 ? batches : [items];
   };
 
+  const resolveApiUrl = (routePath: string): { url: string; crossOrigin: boolean } => {
+    const metaEnv = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+    const rawBase = String(metaEnv?.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+    if (!rawBase) {
+      return { url: routePath, crossOrigin: false };
+    }
+    try {
+      const parsed = new URL(rawBase);
+      const isCross = typeof window !== 'undefined' && parsed.origin !== window.location.origin;
+      return { url: `${rawBase}${routePath}`, crossOrigin: isCross };
+    } catch {
+      return { url: routePath, crossOrigin: false };
+    }
+  };
+
   const requestGradeBatch = async (params: {
     uploadBlob: Blob;
-    fallbackCompactBlob: Blob | null;
+    getCompactVariant: () => Promise<{ blob: Blob; dataUrl: string } | null>;
     fileName: string;
     mimeType: string;
     base64DataUrl: string;
-    compactBase64DataUrl: string;
     batchItems: AnswerKeyItem[];
     skipQualityCheck: boolean;
     sheetFirstNumber: number;
     sheetLastNumber: number;
+    batchLabel?: string;
   }): Promise<any> => {
-    const attempts: Array<{ mode: 'multipart' | 'json'; compact: boolean }> = [
-      { mode: 'multipart', compact: false },
-      { mode: 'json', compact: false },
-      { mode: 'json', compact: true }
+    const attempts: Array<{ mode: 'multipart' | 'json'; compact: boolean; retryDelayMs: number }> = [
+      { mode: 'multipart', compact: false, retryDelayMs: 450 },
+      { mode: 'json', compact: false, retryDelayMs: 950 },
+      { mode: 'json', compact: true, retryDelayMs: 0 }
     ];
 
-    let lastErrorMessage = 'Gagal menghubungi layanan koreksi foto.';
+    const { url: endpointUrl, crossOrigin } = resolveApiUrl('/api/grade-offline-photo');
+    const { url: healthUrl } = resolveApiUrl('/api/health');
+    // 'include' ensures session/proxy cookies are forwarded on Android Chrome & preview origins
+    const fetchCredentials: RequestCredentials = crossOrigin ? 'omit' : 'include';
+
+    let lastErrorMessage = 'Gagal menghubungi layanan koreksi foto. Silakan coba lagi.';
+    let lastNeedsReload = false;
+    let didWarmupSession = false;
+    let multipartAccepted = false;
+    let sawAuthHtml = 0;
+    let sawStaticSpaHtml = 0;
 
     for (let idx = 0; idx < attempts.length; idx++) {
       const attempt = attempts[idx];
+      const useMultipart = attempt.mode === 'multipart' || (multipartAccepted && !attempt.compact);
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 75000);
+      const timer = setTimeout(() => controller.abort(), 56000);
+
+      if (idx > 0 && params.batchLabel) {
+        setGradingProgress(
+          `${params.batchLabel} — mencoba ulang otomatis (${idx + 1}/${attempts.length})...`
+        );
+      }
 
       try {
+        const compactVariant = attempt.compact ? await params.getCompactVariant() : null;
         let res: Response;
-        if (attempt.mode === 'multipart') {
+        if (useMultipart) {
           const formData = new FormData();
-          const targetBlob =
-            attempt.compact && params.fallbackCompactBlob ? params.fallbackCompactBlob : params.uploadBlob;
+          const targetBlob = compactVariant?.blob || params.uploadBlob;
           formData.append('file', targetBlob, params.fileName);
           formData.append('answerKey', JSON.stringify(params.batchItems));
           formData.append('subject', effectiveSubject);
@@ -1002,23 +1104,30 @@ export default function OfflineGrader() {
           formData.append('sheetFirstNumber', String(params.sheetFirstNumber));
           formData.append('sheetLastNumber', String(params.sheetLastNumber));
 
-          res = await fetch('/api/grade-offline-photo', {
+          res = await fetch(endpointUrl, {
             method: 'POST',
+            headers: {
+              Accept: 'application/json'
+            },
             body: formData,
+            credentials: fetchCredentials,
+            cache: 'no-store',
             signal: controller.signal
           });
         } else {
           const dataUrlToSend =
-            attempt.compact && params.compactBase64DataUrl
-              ? params.compactBase64DataUrl
-              : params.base64DataUrl || (await blobToDataUrl(params.uploadBlob));
+            compactVariant?.dataUrl ||
+            params.base64DataUrl ||
+            (await blobToDataUrl(params.uploadBlob));
 
-          res = await fetch('/api/grade-offline-photo', {
+          res = await fetch(endpointUrl, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               Accept: 'application/json'
             },
+            credentials: fetchCredentials,
+            cache: 'no-store',
             body: JSON.stringify({
               imageBase64: dataUrlToSend,
               mimeType: params.mimeType,
@@ -1035,9 +1144,42 @@ export default function OfflineGrader() {
           });
         }
 
+        const contentType = String(res.headers.get('content-type') || '').toLowerCase();
         const rawText = await res.text();
-        const trimmed = rawText.trim();
+        // Strip UTF-8 BOM if present before JSON detection
+        const trimmed = rawText.replace(/^\uFEFF/, '').trim();
+        const lowerTrimmed = trimmed.toLowerCase();
+        const finalUrl = String(res.url || '').toLowerCase();
+        const isHtmlPayload =
+          contentType.includes('text/html') ||
+          lowerTrimmed.startsWith('<!doctype html') ||
+          lowerTrimmed.startsWith('<html');
 
+        const isAuthRedirect =
+          res.status === 401 ||
+          (res.redirected &&
+            (finalUrl.includes('cookie_check') ||
+              finalUrl.includes('applet-auth-bridge') ||
+              finalUrl.includes('accounts.google.com') ||
+              finalUrl.includes('signin') ||
+              finalUrl.includes('/login'))) ||
+          lowerTrimmed.includes('__cookie_check') ||
+          lowerTrimmed.includes('applet-auth-bridge') ||
+          lowerTrimmed.includes('<title>cookie check</title>') ||
+          lowerTrimmed.includes('cookie check') ||
+          lowerTrimmed.includes('accounts.google.com') ||
+          lowerTrimmed.includes('third-party cookies');
+
+        const isWarmupHtml =
+          isHtmlPayload &&
+          (lowerTrimmed.includes('warmup_start_time') ||
+            lowerTrimmed.includes('warming up') ||
+            lowerTrimmed.includes('starting server') ||
+            lowerTrimmed.includes('app is starting') ||
+            lowerTrimmed.includes('waking up') ||
+            lowerTrimmed.includes('please wait while'));
+
+        let retryDelayOverrideMs = 0;
         let data: any = null;
         if (trimmed && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
           try {
@@ -1048,35 +1190,162 @@ export default function OfflineGrader() {
         }
 
         if (data && typeof data === 'object') {
+          if (useMultipart) multipartAccepted = true;
           if (res.ok && data.success) {
             return data;
           }
-          // Known explicit server error — stop retrying for non-transient 4xx validation/auth errors
           const errText = data.error || `Gagal memproses koreksi foto (kode ${res.status}).`;
-          if (res.status === 400 || res.status === 403 || res.status === 404 || res.status === 429) {
-            throw Object.assign(new Error(errText), { fatal: true });
+          if (
+            data.retryable === false ||
+            res.status === 400 ||
+            res.status === 403 ||
+            res.status === 404
+          ) {
+            throw Object.assign(new Error(errText), { fatal: true, handled: true });
           }
           lastErrorMessage = errText;
+          lastNeedsReload = false;
+          if (
+            data.errorCode === 'AI_OVERLOADED' ||
+            data.errorCode === 'AI_QUOTA' ||
+            data.errorCode === 'AI_TIMEOUT'
+          ) {
+            if (idx >= 1) {
+              throw Object.assign(new Error(errText), { fatal: true, handled: true });
+            }
+            retryDelayOverrideMs = 1500;
+          }
+        } else if (isAuthRedirect) {
+          sawAuthHtml++;
+          lastNeedsReload = true;
+          lastErrorMessage =
+            'Sesi cookie browser perlu diperbarui (terblokir/kedaluwarsa di browser HP). Ketuk "Muat Ulang Halaman" atau pastikan cookie browser aktif, lalu coba koreksi lagi.';
+          if (!didWarmupSession && !crossOrigin) {
+            didWarmupSession = true;
+            try {
+              const docAny = document as unknown as {
+                requestStorageAccess?: () => Promise<void>;
+              };
+              if (typeof docAny.requestStorageAccess === 'function') {
+                await docAny.requestStorageAccess().catch(() => {});
+              }
+              await fetch(healthUrl, {
+                method: 'GET',
+                credentials: 'include',
+                cache: 'no-store'
+              });
+            } catch {
+              // ignore warm-up error
+            }
+          }
+          if (sawAuthHtml >= 2) {
+            throw Object.assign(new Error(lastErrorMessage), {
+              fatal: true,
+              needsReload: true,
+              handled: true
+            });
+          }
+        } else if (isWarmupHtml) {
+          lastNeedsReload = false;
+          lastErrorMessage =
+            'Server sedang sibuk atau baru dimulai ulang sementara. Tunggu beberapa detik lalu ketuk "Coba Koreksi Ulang".';
+          retryDelayOverrideMs = 1500;
+        } else if (res.status === 413) {
+          lastErrorMessage =
+            'Ukuran foto terlalu besar untuk dikirim. Mengompres foto otomatis...';
+          lastNeedsReload = false;
+        } else if (res.status === 429) {
+          lastErrorMessage =
+            'Kuota permintaan AI sementara penuh karena banyak koreksi bersamaan. Tunggu beberapa detik lalu coba ulang.';
+          lastNeedsReload = false;
+          retryDelayOverrideMs = 1500;
+        } else if (res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504) {
+          lastErrorMessage = `Server koreksi sedang sibuk atau waktu tunggu habis (HTTP ${res.status}). Silakan coba ulang beberapa detik lagi.`;
+          lastNeedsReload = false;
+          retryDelayOverrideMs = 1500;
+        } else if (res.status === 403) {
+          lastErrorMessage =
+            'Akses ke layanan koreksi ditolak sementara oleh server (HTTP 403). Coba muat ulang halaman lalu ulangi.';
+          lastNeedsReload = true;
         } else {
-          // Empty body or HTML proxy page (e.g. 502/504/413/static host)
-          if (res.status === 413) {
-            lastErrorMessage = 'Ukuran foto terlalu besar. Mencoba ulang dengan kompresi lebih ringan...';
-          } else if (res.status === 502 || res.status === 503 || res.status === 504) {
-            lastErrorMessage = `Server koreksi sedang sibuk atau waktu tunggu habis (HTTP ${res.status}). Silakan coba ulang.`;
-          } else if (res.status === 404 || res.status === 405 || trimmed.toLowerCase().startsWith('<!doctype')) {
-            lastErrorMessage = 'Endpoint koreksi otomatis tidak aktif pada alamat hosting ini. Pastikan aplikasi dibuka lewat server utama.';
+          const titleMatch = trimmed.match(/<title[^>]*>([^<]{1,80})<\/title>/i);
+          console.warn(
+            `[OfflineGrader] Non-JSON response status=${res.status} type="${contentType}" redirected=${res.redirected} title="${titleMatch?.[1]?.trim() || ''}"`
+          );
+          const isSpaShell =
+            lowerTrimmed.includes('id="root"') ||
+            lowerTrimmed.includes('memuat cerdas') ||
+            res.status === 404 ||
+            res.status === 405;
+          if (isSpaShell) {
+            sawStaticSpaHtml++;
+            lastErrorMessage = `Layanan API koreksi belum aktif di alamat hosting ini (HTTP ${res.status}). Pastikan aplikasi dibuka melalui alamat server yang benar.`;
+            lastNeedsReload = false;
+            if (sawStaticSpaHtml >= 2) {
+              throw Object.assign(new Error(lastErrorMessage), { fatal: true, handled: true });
+            }
+          } else if (isHtmlPayload && res.status === 200) {
+            // Probe /api/health to distinguish a healthy session (proxy intercepted a transient 502/503/504)
+            // from a genuinely expired browser session.
+            let sessionHealthy = false;
+            if (!crossOrigin) {
+              try {
+                const hRes = await fetch(healthUrl, {
+                  method: 'GET',
+                  credentials: 'include',
+                  cache: 'no-store',
+                  headers: { Accept: 'application/json' }
+                });
+                const hType = String(hRes.headers.get('content-type') || '').toLowerCase();
+                if (hRes.ok && hType.includes('application/json')) {
+                  const hJson = await hRes.json().catch(() => null);
+                  sessionHealthy = Boolean(hJson && hJson.status === 'ok');
+                }
+              } catch {
+                sessionHealthy = false;
+              }
+            }
+
+            if (sessionHealthy) {
+              lastNeedsReload = false;
+              lastErrorMessage =
+                'Server AI sedang mengalami lonjakan trafik sementara. Tunggu beberapa detik lalu ketuk "Coba Koreksi Ulang".';
+              retryDelayOverrideMs = 1500;
+            } else {
+              sawAuthHtml++;
+              lastNeedsReload = true;
+              lastErrorMessage =
+                'Sesi akses server perlu diperbarui oleh browser. Silakan ketuk "Muat Ulang Halaman" lalu coba koreksi lagi.';
+              if (sawAuthHtml >= 2) {
+                throw Object.assign(new Error(lastErrorMessage), {
+                  fatal: true,
+                  needsReload: true,
+                  handled: true
+                });
+              }
+            }
           } else if (!trimmed) {
             lastErrorMessage = `Koneksi ke server koreksi terputus tanpa respons (HTTP ${res.status || 'kosong'}). Periksa koneksi internet lalu coba ulang.`;
+            lastNeedsReload = false;
           } else {
-            lastErrorMessage = `Respons server tidak dikenali (HTTP ${res.status}). Silakan coba lagi.`;
+            lastErrorMessage = `Respons server tidak valid (HTTP ${res.status}). Silakan coba koreksi ulang atau muat ulang halaman.`;
+            lastNeedsReload = true;
           }
+        }
+
+        if (idx < attempts.length - 1) {
+          const waitMs = retryDelayOverrideMs || attempt.retryDelayMs || 600 * (idx + 1);
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
         }
       } catch (err: any) {
         if (err?.fatal) {
           throw err;
         }
         if (err?.name === 'AbortError') {
-          lastErrorMessage = 'Waktu tunggu analisis foto habis. Silakan coba ulang dengan foto yang jelas dan koneksi stabil.';
+          lastErrorMessage =
+            'Waktu tunggu analisis foto habis. Silakan coba ulang dengan foto yang jelas dan koneksi stabil.';
+          lastNeedsReload = false;
         } else {
           lastErrorMessage = err?.message || 'Koneksi ke server terganggu saat mengirim foto.';
         }
@@ -1085,11 +1354,12 @@ export default function OfflineGrader() {
       }
 
       if (idx < attempts.length - 1) {
-        await new Promise((r) => setTimeout(r, 600 * (idx + 1)));
+        const waitMs = attempt.retryDelayMs || 600 * (idx + 1);
+        await new Promise((r) => setTimeout(r, waitMs));
       }
     }
 
-    throw new Error(lastErrorMessage);
+    throw Object.assign(new Error(lastErrorMessage), { needsReload: lastNeedsReload, handled: true });
   };
 
   const handleRunAutoGrade = async () => {
@@ -1103,7 +1373,8 @@ export default function OfflineGrader() {
     }
 
     setIsGrading(true);
-    setGradingProgress('Menyiapkan & mengoptimalkan foto lembar jawaban...');
+    setGradingProgress('Menyiapkan foto lembar jawaban...');
+    setGradingError(null);
     setGradingResult(null);
     setPhotoRejection(null);
     setTeacherApprovedFinal(false);
@@ -1116,31 +1387,37 @@ export default function OfflineGrader() {
 
     try {
       let uploadBlob: Blob = selectedFile;
-      let fallbackCompactBlob: Blob | null = null;
       let orientedDataUrl = '';
-      let compactDataUrl = '';
       let uploadMimeType = selectedFile.type || 'image/jpeg';
+      let cachedCompact: { blob: Blob; dataUrl: string } | null | undefined;
 
       const isPdf =
         selectedFile.type === 'application/pdf' ||
         selectedFile.name.toLowerCase().endsWith('.pdf');
 
+      const getCompactVariant = async (): Promise<{ blob: Blob; dataUrl: string } | null> => {
+        if (isPdf) return null;
+        if (cachedCompact !== undefined) return cachedCompact;
+        try {
+          const compact = await generateOrientedImageData(selectedFile, rotationDeg, 1024, 0.72);
+          cachedCompact = { blob: compact.blob, dataUrl: compact.dataUrl };
+        } catch {
+          cachedCompact = null;
+        }
+        return cachedCompact;
+      };
+
       if (!isPdf) {
         try {
-          // Sharp resolution for multi-column OMR tables while keeping upload lightweight on mobile 4G
-          let oriented = await generateOrientedImageData(selectedFile, rotationDeg, 1500, 0.86);
-          if (oriented.blob.size > 1.8 * 1024 * 1024) {
-            oriented = await generateOrientedImageData(selectedFile, rotationDeg, 1320, 0.8);
+          // 1280px @ 0.82 JPEG: tajam untuk tabel OMR 4 kolom namun ringan & sangat cepat diunggah + diproses AI
+          let oriented = await generateOrientedImageData(selectedFile, rotationDeg, 1280, 0.82);
+          if (oriented.blob.size > 1.2 * 1024 * 1024) {
+            oriented = await generateOrientedImageData(selectedFile, rotationDeg, 1120, 0.76);
           }
           uploadBlob = oriented.blob;
           orientedDataUrl = oriented.dataUrl;
           uploadMimeType = 'image/jpeg';
           setOrientedPhotoDataUrl(orientedDataUrl);
-
-          // Pre-build compact fallback only if retry is needed
-          const compact = await generateOrientedImageData(selectedFile, rotationDeg, 1120, 0.74);
-          fallbackCompactBlob = compact.blob;
-          compactDataUrl = compact.dataUrl;
         } catch (imgErr) {
           // Fallback for HEIC / formats browser canvas cannot decode directly
           if (rotationDeg !== 0) {
@@ -1166,23 +1443,23 @@ export default function OfflineGrader() {
       const firstBatch = batches[0];
       const firstBatchStart = firstBatch[0]?.number ?? 1;
       const firstBatchEnd = firstBatch[firstBatch.length - 1]?.number ?? firstBatchStart;
-      setGradingProgress(
+      const firstBatchLabel =
         batches.length === 1
-          ? 'Memeriksa kualitas foto & mendeteksi jawaban...'
-          : `Memeriksa foto & koreksi no. ${firstBatchStart}–${firstBatchEnd} (1/${batches.length})...`
-      );
+          ? `Memeriksa & mengoreksi ${sortedKey.length} soal`
+          : `Koreksi no. ${firstBatchStart}–${firstBatchEnd} (1/${batches.length})`;
+      setGradingProgress(`${firstBatchLabel}...`);
 
       const firstData = await requestGradeBatch({
         uploadBlob,
-        fallbackCompactBlob,
+        getCompactVariant,
         fileName: selectedFile.name || 'lembar_jawaban.jpg',
         mimeType: uploadMimeType,
         base64DataUrl: orientedDataUrl,
-        compactBase64DataUrl: compactDataUrl,
         batchItems: firstBatch,
         skipQualityCheck: false,
         sheetFirstNumber,
-        sheetLastNumber
+        sheetLastNumber,
+        batchLabel: firstBatchLabel
       });
 
       if (firstData.photoRejected) {
@@ -1205,47 +1482,55 @@ export default function OfflineGrader() {
       if (firstRes.overallNotes) mergedNotes.push(firstRes.overallNotes);
       allItems.push(...firstRes.items);
 
-      // Process remaining batches with gentle concurrency (2 at a time) for speed without flooding quota
-      let completedCount = 1;
+      // Process remaining batches sequentially (with 20-item batches, 40 PG = just 1 extra call)
+      // to stay fast while preventing burst 429 rate-limit errors on free-tier keys.
       const remainingBatches = batches.slice(1);
-      for (let i = 0; i < remainingBatches.length; i += 2) {
-        const pair = remainingBatches.slice(i, i + 2);
-        const rangeLabels = pair
-          .map((b) => `${b[0]?.number ?? '?'}–${b[b.length - 1]?.number ?? '?'}`)
-          .join(' & ');
-        setGradingProgress(
-          `Mengoreksi no. ${rangeLabels} (${Math.min(completedCount + pair.length, batches.length)}/${batches.length})...`
-        );
+      if (remainingBatches.length > 0) {
+        let completedRemaining = 0;
+        const CONCURRENCY = 1;
+        let cursor = 0;
 
-        const pairResults = await Promise.all(
-          pair.map(async (batch) => {
+        const runWorker = async () => {
+          while (cursor < remainingBatches.length) {
+            const idx = cursor++;
+            if (idx > 0) {
+              await new Promise((r) => setTimeout(r, 300));
+            }
+            const batch = remainingBatches[idx];
             const bStart = batch[0]?.number ?? 1;
             const bEnd = batch[batch.length - 1]?.number ?? bStart;
+            const stepNumber = idx + 2;
+            const batchLabel = `Mengoreksi no. ${bStart}–${bEnd} (${stepNumber}/${batches.length})`;
+            setGradingProgress(`${batchLabel}...`);
+
             const data = await requestGradeBatch({
               uploadBlob,
-              fallbackCompactBlob,
+              getCompactVariant,
               fileName: selectedFile.name || 'lembar_jawaban.jpg',
               mimeType: uploadMimeType,
               base64DataUrl: orientedDataUrl,
-              compactBase64DataUrl: compactDataUrl,
               batchItems: batch,
               skipQualityCheck: true,
               sheetFirstNumber,
-              sheetLastNumber
+              sheetLastNumber,
+              batchLabel: `Koreksi no. ${bStart}–${bEnd}`
             });
             const batchRes = data.result as GradingResult;
             if (!batchRes || !Array.isArray(batchRes.items)) {
               throw new Error(`Hasil koreksi untuk no. ${bStart}–${bEnd} tidak lengkap. Silakan coba lagi.`);
             }
-            return batchRes;
-          })
-        );
+            if (batchRes.overallNotes) mergedNotes.push(batchRes.overallNotes);
+            allItems.push(...batchRes.items);
+            completedRemaining++;
+            if (completedRemaining < remainingBatches.length) {
+              setGradingProgress(
+                `Selesai ${completedRemaining + 1}/${batches.length} bagian...`
+              );
+            }
+          }
+        };
 
-        pairResults.forEach((batchRes) => {
-          if (batchRes.overallNotes) mergedNotes.push(batchRes.overallNotes);
-          allItems.push(...batchRes.items);
-        });
-        completedCount += pair.length;
+        await Promise.all(Array.from({ length: CONCURRENCY }, () => runWorker()));
       }
 
       // Restore original order by question number
@@ -1314,8 +1599,14 @@ export default function OfflineGrader() {
         );
       }
     } catch (err: any) {
-      console.error('Auto-grade error:', err);
-      showToast(err?.message || 'Gagal melakukan koreksi otomatis.', 'error');
+      if (err?.handled) {
+        console.warn('[OfflineGrader] Koreksi tertunda:', err?.message || err);
+      } else {
+        console.error('Auto-grade error:', err);
+      }
+      const message = err?.message || 'Gagal melakukan koreksi otomatis.';
+      setGradingError({ message, needsReload: Boolean(err?.needsReload) });
+      showToast(message, 'error');
     } finally {
       setIsGrading(false);
       setGradingProgress('');
@@ -1934,23 +2225,21 @@ export default function OfflineGrader() {
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
                     Kelas / Rombel <span className="text-rose-500">*</span>
                   </label>
-                  {isAdmin ? (
-                    <select
-                      value={selectedClass}
-                      onChange={(e) => setSelectedClass(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-indigo-500"
-                    >
-                      {ALL_AVAILABLE_CLASSES.map((c) => (
-                        <option key={c} value={c}>
-                          {c}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <div className="px-3 py-2 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-xs font-bold text-indigo-700 dark:text-indigo-300">
-                      {selectedClass}
-                    </div>
-                  )}
+                  <select
+                    value={selectedClass}
+                    onChange={(e) => {
+                      classManuallySelectedRef.current = true;
+                      setSelectedClass(e.target.value);
+                    }}
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    {classSelectOptions.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                        {!isAdmin && userData?.assigned_class === c ? ' (Kelas Wali)' : ''}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 <div>
@@ -2738,6 +3027,33 @@ export default function OfflineGrader() {
                           </>
                         )}
                       </button>
+
+                      {gradingError && !isGrading && (
+                        <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 text-xs text-rose-900 dark:text-rose-200 space-y-2.5">
+                          <div className="flex items-start gap-2">
+                            <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                            <p className="leading-relaxed font-medium">{gradingError.message}</p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 pl-6">
+                            {gradingError.needsReload && (
+                              <button
+                                type="button"
+                                onClick={() => window.location.reload()}
+                                className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] cursor-pointer"
+                              >
+                                Muat Ulang Halaman
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={handleRunAutoGrade}
+                              className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-rose-300 dark:border-rose-700 text-rose-700 dark:text-rose-300 font-bold text-[11px] hover:bg-rose-100/60 cursor-pointer"
+                            >
+                              Coba Koreksi Ulang
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </>

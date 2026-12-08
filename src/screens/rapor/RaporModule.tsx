@@ -64,12 +64,14 @@ import {
   createEmptyRaporRecord,
   deleteRaporRecord,
   finalizeRaporRecord,
+  mergeAutoGradesIntoRaporRecord,
   pullAttendanceFromExistingDb,
   pullGradesFromExistingDb,
   refreshFinalizedSnapshot,
   reopenRaporRecord,
   resolveActiveSignaturesForClass,
   saveRaporRecord,
+  subscribeGradesForRapor,
   subscribeRaporSettings,
   subscribeRaporSignatures,
   subscribeStudentsForRapor,
@@ -211,6 +213,8 @@ export default function RaporModule({ section }: RaporModuleProps) {
   const [saving, setSaving] = useState(false);
   const [pulling, setPulling] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
+  // Nilai realtime dari koleksi `grades/{studentId}` untuk sinkronisasi otomatis ke rapor
+  const [gradesByStudentMap, setGradesByStudentMap] = useState<Record<string, Record<string, any>>>({});
 
   // Pratinjau & Cetak options
   const [paperSize, setPaperSize] = useState<RaporPaperSize>('A4');
@@ -292,10 +296,13 @@ export default function RaporModule({ section }: RaporModuleProps) {
       }
     });
 
+    const unsubGrades = subscribeGradesForRapor(setGradesByStudentMap);
+
     return () => {
       unsubSet();
       unsubSig();
       unsubAllStudents();
+      unsubGrades();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -363,21 +370,49 @@ export default function RaporModule({ section }: RaporModuleProps) {
     return () => unsub();
   }, [section]);
 
-  // Filter rapor khusus kelas yang sedang dibuka
-  const classRapors = useMemo(
-    () => periodRapors.filter((r) => isClassMatch(r.classId, selectedClass)),
-    [periodRapors, selectedClass]
-  );
+  // Filter rapor khusus kelas yang sedang dibuka + gabungkan otomatis nilai Tugas/UH/PTS/PAS dari `grades`
+  const classRapors = useMemo(() => {
+    const rawClassRapors = periodRapors.filter((r) => isClassMatch(r.classId, selectedClass));
+    const byId = new Map<string, RaporRecord>();
+    for (const r of rawClassRapors) {
+      const mergedRes = mergeAutoGradesIntoRaporRecord(r, gradesByStudentMap[r.studentId], settings);
+      byId.set(r.studentId, mergedRes.record);
+    }
+    // Sertakan siswa yang belum punya dokumen `rapor_siswa` tetapi sudah punya nilai di `grades`
+    // agar Dashboard, Data Rapor, dan Rata-Rata Kelas langsung menampilkan nilai otomatis!
+    for (let idx = 0; idx < students.length; idx++) {
+      const stu = students[idx];
+      if (byId.has(stu.id)) continue;
+      const stuGrades = gradesByStudentMap[stu.id];
+      if (!stuGrades || Object.keys(stuGrades).length === 0) continue;
+      const virtual = createEmptyRaporRecord({
+        student: { ...stu, absen_number: String(idx + 1) },
+        academicYear,
+        semester,
+        settings,
+      });
+      const mergedRes = mergeAutoGradesIntoRaporRecord(virtual, stuGrades, settings);
+      if (mergedRes.autoFilledCount > 0) {
+        byId.set(stu.id, mergedRes.record);
+      }
+    }
+    return Array.from(byId.values());
+  }, [periodRapors, selectedClass, gradesByStudentMap, settings, students, academicYear, semester]);
 
   const raporByStudentId = useMemo(() => {
     const m: Record<string, RaporRecord> = {};
     for (const r of periodRapors) {
-      m[r.studentId] = r;
+      m[r.studentId] = mergeAutoGradesIntoRaporRecord(r, gradesByStudentMap[r.studentId], settings).record;
+    }
+    for (const r of classRapors) {
+      if (!m[r.studentId]) {
+        m[r.studentId] = r;
+      }
     }
     return m;
-  }, [periodRapors]);
+  }, [periodRapors, classRapors, gradesByStudentMap, settings]);
 
-  // Rata-rata kelas LIVE (hitung dari dokumen rapor nyata + draft aktif siswa yang sedang diedit!)
+  // Rata-rata kelas LIVE (hitung dari dokumen rapor + nilai otomatis `grades` + draft aktif siswa yang sedang diedit!)
   const classAverages = useMemo(() => {
     const merged: RaporRecord[] = classRapors.map((r) =>
       draft && r.studentId === draft.studentId ? draft : r
@@ -417,63 +452,71 @@ export default function RaporModule({ section }: RaporModuleProps) {
       return;
     }
 
-    if (storedRaporForSelected) {
+    const stuGrades = gradesByStudentMap[selectedStudent.id];
+    const storedPersisted = periodRapors.find((r) => r.studentId === selectedStudent.id) || null;
+
+    if (storedPersisted) {
       // Pastikan identitas siswa tetap segar (kecuali jika sudah final)
-      const isFinal = storedRaporForSelected.status === 'final';
-      setDraft({
-        ...storedRaporForSelected,
-        studentName: isFinal ? storedRaporForSelected.studentName : selectedStudent.name,
-        nisn: isFinal ? storedRaporForSelected.nisn : selectedStudent.nisn || storedRaporForSelected.nisn,
-        classId: isFinal ? storedRaporForSelected.classId : selectedStudent.classId,
+      const isFinal = storedPersisted.status === 'final';
+      const hydrated: RaporRecord = {
+        ...storedPersisted,
+        studentName: isFinal ? storedPersisted.studentName : selectedStudent.name,
+        nisn: isFinal ? storedPersisted.nisn : selectedStudent.nisn || storedPersisted.nisn,
+        classId: isFinal ? storedPersisted.classId : selectedStudent.classId,
         absenNumber: String(selectedStudentIdx >= 0 ? selectedStudentIdx + 1 : selectedStudent.absen_number || ''),
-        scoresKD: storedRaporForSelected.scoresKD || {},
-        scoresCK: storedRaporForSelected.scoresCK || {},
-        kehadiran: storedRaporForSelected.kehadiran || { sakit: '', izin: '', alpa: '' },
-        akhlak: storedRaporForSelected.akhlak || {},
-        hafalan: storedRaporForSelected.hafalan || {},
-        keputusan: storedRaporForSelected.keputusan || { status: '', kelasTujuan: '', keterangan: '' },
+        scoresKD: storedPersisted.scoresKD || {},
+        scoresCK: storedPersisted.scoresCK || {},
+        manualOverrides: storedPersisted.manualOverrides || [],
+        kehadiran: storedPersisted.kehadiran || { sakit: '', izin: '', alpa: '' },
+        akhlak: storedPersisted.akhlak || {},
+        hafalan: storedPersisted.hafalan || {},
+        keputusan: storedPersisted.keputusan || { status: '', kelasTujuan: '', keterangan: '' },
         pengesahan: {
-          tempat: storedRaporForSelected.pengesahan?.tempat || settings.identity.tempatPenerbitan || 'Kotayasa',
+          tempat: storedPersisted.pengesahan?.tempat || settings.identity.tempatPenerbitan || 'Kotayasa',
           tanggal:
-            storedRaporForSelected.pengesahan?.tanggal ||
+            storedPersisted.pengesahan?.tanggal ||
             (semester === '2'
               ? settings.identity.tanggalPenerbitanGenap
               : settings.identity.tanggalPenerbitanGanjil) ||
             '',
-          namaOrangTua: storedRaporForSelected.pengesahan?.namaOrangTua || selectedStudent.parentName || '',
+          namaOrangTua: storedPersisted.pengesahan?.namaOrangTua || selectedStudent.parentName || '',
           namaWaliKelas:
-            storedRaporForSelected.pengesahan?.namaWaliKelas ||
+            storedPersisted.pengesahan?.namaWaliKelas ||
             activeSignatures.wali?.ownerName ||
             (!isAdmin ? userData?.name || '' : ''),
           nipWaliKelas:
-            storedRaporForSelected.pengesahan?.nipWaliKelas || activeSignatures.wali?.ownerNip || '',
+            storedPersisted.pengesahan?.nipWaliKelas || activeSignatures.wali?.ownerNip || '',
           namaKepalaSekolah:
-            storedRaporForSelected.pengesahan?.namaKepalaSekolah ||
+            storedPersisted.pengesahan?.namaKepalaSekolah ||
             activeSignatures.principal?.ownerName ||
             '',
           nipKepalaSekolah:
-            storedRaporForSelected.pengesahan?.nipKepalaSekolah ||
+            storedPersisted.pengesahan?.nipKepalaSekolah ||
             activeSignatures.principal?.ownerNip ||
             '',
         },
-        history: storedRaporForSelected.history || [],
-      });
+        history: storedPersisted.history || [],
+      };
+      const synced = isFinal
+        ? hydrated
+        : mergeAutoGradesIntoRaporRecord(hydrated, stuGrades, settings).record;
+      setDraft(synced);
       setIsDirty(false);
     } else {
-      setDraft(
-        createEmptyRaporRecord({
-          student: {
-            ...selectedStudent,
-            absen_number: String(selectedStudentIdx >= 0 ? selectedStudentIdx + 1 : selectedStudent.absen_number || ''),
-          },
-          academicYear,
-          semester,
-          settings,
-          waliSig: activeSignatures.wali,
-          principalSig: activeSignatures.principal,
-          fallbackTeacherName: !isAdmin ? userData?.name || '' : '',
-        })
-      );
+      const emptyRec = createEmptyRaporRecord({
+        student: {
+          ...selectedStudent,
+          absen_number: String(selectedStudentIdx >= 0 ? selectedStudentIdx + 1 : selectedStudent.absen_number || ''),
+        },
+        academicYear,
+        semester,
+        settings,
+        waliSig: activeSignatures.wali,
+        principalSig: activeSignatures.principal,
+        fallbackTeacherName: !isAdmin ? userData?.name || '' : '',
+      });
+      const synced = mergeAutoGradesIntoRaporRecord(emptyRec, stuGrades, settings).record;
+      setDraft(synced);
       setIsDirty(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -483,6 +526,9 @@ export default function RaporModule({ section }: RaporModuleProps) {
     semester,
     storedRaporForSelected?.updatedAt,
     storedRaporForSelected?.status,
+    gradesByStudentMap,
+    settings.kompetensiDasar,
+    settings.ciriKhusus,
   ]);
 
   const classOptions = useMemo(() => {
@@ -558,10 +604,10 @@ export default function RaporModule({ section }: RaporModuleProps) {
         for (const [id, score] of Object.entries(pulled.scoresCK)) {
           nextCK[id] = { kkm: nextCK[id]?.kkm ?? 70, nilai: score };
         }
-        return { ...prev, scoresKD: nextKD, scoresCK: nextCK };
+        return { ...prev, scoresKD: nextKD, scoresCK: nextCK, manualOverrides: [] };
       });
       setIsDirty(true);
-      notify(`Berhasil menarik ${pulled.matchedCount} nilai dari data Penilaian. Klik Simpan untuk menyimpan ke rapor.`);
+      notify(`Sinkronisasi ulang berhasil: ${pulled.matchedCount} nilai rata-rata (Tugas, UH, PTS, PAS) diperbarui. Klik Simpan untuk mengunci ke draft.`);
     } catch (err: any) {
       notify(err?.message || 'Gagal menarik nilai dari database.', 'error');
     } finally {
@@ -661,22 +707,33 @@ export default function RaporModule({ section }: RaporModuleProps) {
     setDownloadingPdf(true);
     try {
       const sigs = resolveActiveSignaturesForClass(rec.classId, sigMap, schoolRaw);
-      // Hitung rata-rata kelas dari periodRapors jika sama periode, atau kosong jika arsip periode lain
-      const sameClassPeriod = periodRapors.filter(
-        (r) =>
-          r.academicYear === rec.academicYear &&
-          r.semester === rec.semester &&
-          isClassMatch(r.classId, rec.classId)
-      );
-      const avgSrc = sameClassPeriod.length > 0 ? sameClassPeriod : [rec];
+      // Pastikan nilai rata-rata kelas ikut menyertakan seluruh nilai otomatis dari `grades`
+      const sameClassPeriod =
+        rec.academicYear === academicYear &&
+        rec.semester === semester &&
+        isClassMatch(rec.classId, selectedClass)
+          ? classRapors
+          : periodRapors
+              .filter(
+                (r) =>
+                  r.academicYear === rec.academicYear &&
+                  r.semester === rec.semester &&
+                  isClassMatch(r.classId, rec.classId)
+              )
+              .map((r) => mergeAutoGradesIntoRaporRecord(r, gradesByStudentMap[r.studentId], settings).record);
+      const effectiveRec =
+        rec.status === 'final'
+          ? rec
+          : mergeAutoGradesIntoRaporRecord(rec, gradesByStudentMap[rec.studentId], settings).record;
+      const avgSrc = sameClassPeriod.length > 0 ? sameClassPeriod : [effectiveRec];
       const avgs = computeClassAverages(
-        avgSrc.map((x) => (x.id === rec.id ? rec : x)),
-        rec.finalSnapshot?.kompetensiDasar || settings.kompetensiDasar,
-        rec.finalSnapshot?.ciriKhusus || settings.ciriKhusus
+        avgSrc.map((x) => (x.id === effectiveRec.id ? effectiveRec : x)),
+        effectiveRec.finalSnapshot?.kompetensiDasar || settings.kompetensiDasar,
+        effectiveRec.finalSnapshot?.ciriKhusus || settings.ciriKhusus
       );
 
       await downloadRaporPdf({
-        record: rec,
+        record: effectiveRec,
         settings,
         classAvgKD: avgs.kd,
         classAvgCK: avgs.ck,
@@ -842,12 +899,13 @@ export default function RaporModule({ section }: RaporModuleProps) {
 
     const setField = (field: 'kkm' | 'nilai', raw: string) => {
       const normalized = raw.replace(',', '.');
+      const rawNum = parseFloat(normalized);
       const parsed: number | '' =
         normalized.trim() === ''
           ? ''
-          : Number.isNaN(parseFloat(normalized))
+          : Number.isNaN(rawNum)
             ? ''
-            : Math.min(100, Math.max(0, parseFloat(normalized)));
+            : Math.round((Math.min(100, Math.max(0, rawNum)) + Number.EPSILON) * 100) / 100;
       updateDraft((prev) => {
         const curMap = group === 'kd' ? prev.scoresKD : prev.scoresCK;
         const curEntry = curMap?.[subjectId] || { kkm: defaultKkm, nilai: '' };
@@ -855,7 +913,18 @@ export default function RaporModule({ section }: RaporModuleProps) {
           ...curMap,
           [subjectId]: { ...curEntry, [field]: raw.trim() === '' ? '' : parsed },
         };
-        return group === 'kd' ? { ...prev, scoresKD: nextMap } : { ...prev, scoresCK: nextMap };
+        const overrideKey = `${group}:${subjectId}`;
+        const prevOverrides = new Set(prev.manualOverrides || []);
+        if (field === 'nilai') {
+          if (raw.trim() === '') {
+            prevOverrides.delete(overrideKey);
+          } else {
+            prevOverrides.add(overrideKey);
+          }
+        }
+        return group === 'kd'
+          ? { ...prev, scoresKD: nextMap, manualOverrides: Array.from(prevOverrides) }
+          : { ...prev, scoresCK: nextMap, manualOverrides: Array.from(prevOverrides) };
       });
     };
 
@@ -875,7 +944,7 @@ export default function RaporModule({ section }: RaporModuleProps) {
         <td className="px-2 py-1.5 text-center border-r border-slate-200 dark:border-slate-800">
           <input
             type="number"
-            step="0.1"
+            step="0.01"
             min={0}
             max={100}
             disabled={isLocked}
@@ -1541,7 +1610,7 @@ export default function RaporModule({ section }: RaporModuleProps) {
                 className="w-full px-2.5 py-1 text-sm tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md disabled:opacity-60"
               />
             </div>
-            <div className="flex items-end justify-start md:justify-end">
+            <div className="flex flex-col items-start md:items-end justify-end gap-1">
               <button
                 type="button"
                 disabled={isLocked || pulling}
@@ -1549,8 +1618,11 @@ export default function RaporModule({ section }: RaporModuleProps) {
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 rounded-lg cursor-pointer disabled:opacity-50"
               >
                 {pulling ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                <span>Tarik Nilai dari Penilaian</span>
+                <span>Sinkron Ulang Semua Nilai</span>
               </button>
+              <span className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                Otomatis terisi rata-rata semua nilai (Tugas, UH, PTS, PAS) · maks 2 desimal
+              </span>
             </div>
           </div>
 

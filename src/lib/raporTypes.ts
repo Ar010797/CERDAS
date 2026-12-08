@@ -59,6 +59,7 @@ export interface RaporLogoConfig {
 }
 
 export type WatermarkType = 'none' | 'logo' | 'school_name' | 'custom_text' | 'logo_and_text';
+export type WatermarkColorMode = 'original' | 'tinted' | 'grayscale';
 
 export interface RaporWatermarkConfig {
   enabled: boolean;
@@ -68,9 +69,10 @@ export interface RaporWatermarkConfig {
   customText: string;
   size: number; // 25 - 140 (mm for logo / scale % for text)
   position: 'center' | 'diagonal';
-  opacity: number; // 0.02 - 0.25
+  opacity: number; // 0.02 - 0.30
   rotation: number; // -60 to 60 deg
-  color: string; // hex e.g. '#9ca3af'
+  color: string; // hex e.g. '#059669'
+  colorMode?: WatermarkColorMode; // 'original' = warna asli logo, 'tinted' = diwarnai sesuai pilihan, 'grayscale' = abu-abu
 }
 
 export interface RaporSettingsData {
@@ -168,6 +170,8 @@ export interface RaporRecord {
   status: RaporStatus;
   scoresKD: Record<string, RaporScoreEntry>; // keyed by subject id
   scoresCK: Record<string, RaporScoreEntry>; // keyed by subject id
+  /** Daftar kunci mapel (misal "kd:matematika") yang diedit manual oleh wali kelas agar tidak tertimpa sinkronisasi otomatis */
+  manualOverrides?: string[];
   kehadiran: {
     sakit: number | '';
     izin: number | '';
@@ -302,9 +306,10 @@ export const DEFAULT_RAPOR_SETTINGS: RaporSettingsData = {
     customText: 'SEKOLAH ISLAM MIFTAHUSSALAM',
     size: 85,
     position: 'center',
-    opacity: 0.06,
+    opacity: 0.12,
     rotation: 0,
-    color: '#9ca3af',
+    color: '#059669',
+    colorMode: 'original',
   },
   kompetensiDasar: DEFAULT_KOMPETENSI_DASAR,
   ciriKhusus: DEFAULT_CIRI_KHUSUS,
@@ -360,23 +365,34 @@ export function computePredicate(score: number | '' | null | undefined, rules: R
 }
 
 /**
- * Format angka rapor standar Indonesia dengan koma desimal (misal: 90,6)
+ * Bulatkan angka maksimal 2 angka di belakang koma tanpa galat floating-point
  */
-export function formatScoreId(val: number | '' | null | undefined, decimals = 1): string {
+export function roundMax2(val: number): number {
+  return Math.round((val + Number.EPSILON) * 100) / 100;
+}
+
+/**
+ * Format angka rapor standar Indonesia dengan koma desimal, MAKSIMAL 2 angka setelah koma.
+ * Angka nol berlebih di belakang koma dihapus otomatis (misal: 85 -> "85", 85.5 -> "85,5", 85.666 -> "85,67").
+ */
+export function formatScoreId(val: number | '' | null | undefined, maxDecimals = 2): string {
   if (val === '' || val === null || val === undefined) return '-';
-  const num = Number(val);
-  if (Number.isNaN(num)) return '-';
-  const fixed = num.toFixed(decimals);
+  const num = typeof val === 'string' ? Number(String(val).replace(',', '.').trim()) : Number(val);
+  if (!Number.isFinite(num)) return '-';
+  const clampedDecimals = Math.max(0, Math.min(2, maxDecimals));
+  const factor = Math.pow(10, clampedDecimals);
+  const rounded = Math.round((num + Number.EPSILON) * factor) / factor;
+  if (Object.is(rounded, -0) || rounded === 0) return '0';
+  const fixed = rounded.toFixed(clampedDecimals).replace(/\.?0+$/, '');
   return fixed.replace('.', ',');
 }
 
 /**
- * Format angka rata-rata atau jumlah: gunakan 1 desimal (atau 2 jika presisi asli memiliki 2 desimal)
+ * Format angka rata-rata atau jumlah: maksimal 2 angka setelah koma dengan pemisah koma Indonesia
  */
 export function formatSummaryScoreId(val: number | null | undefined): string {
-  if (val === null || val === undefined || Number.isNaN(val)) return '-';
-  const rounded1 = Math.round(val * 10) / 10;
-  return rounded1.toFixed(1).replace('.', ',');
+  if (val === null || val === undefined || !Number.isFinite(val)) return '-';
+  return formatScoreId(val, 2);
 }
 
 /**

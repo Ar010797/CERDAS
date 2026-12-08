@@ -34,7 +34,6 @@ import {
   flattenSubjectIds,
 } from './raporTypes';
 import { getClassVariants, isMtsClass, normalizeClassName } from './schoolClasses';
-import { calculateAverageTugas } from './gradeSync';
 
 const RAPOR_SETTINGS_DOC = doc(db, 'rapor_settings', 'utama');
 const SCHOOL_SETTINGS_DOC = doc(db, 'pengaturan_sekolah', 'utama');
@@ -50,8 +49,12 @@ export function mergeRaporSettings(raw: any, schoolFallback?: any): RaporSetting
       namaYayasan: idRaw.namaYayasan ?? schoolFallback?.namaYayasan ?? base.identity.namaYayasan,
       namaSekolah: idRaw.namaSekolah || schoolFallback?.namaSekolah || base.identity.namaSekolah,
       subLokasi: idRaw.subLokasi ?? base.identity.subLokasi,
-      alamatSekolah: idRaw.alamatSekolah || schoolFallback?.alamatSekolah || base.identity.alamatSekolah,
-      nomorTelepon: idRaw.nomorTelepon ?? schoolFallback?.nomorTelepon ?? base.identity.nomorTelepon,
+      alamatSekolah:
+        typeof idRaw.alamatSekolah === 'string' && idRaw.alamatSekolah.trim() !== ''
+          ? idRaw.alamatSekolah
+          : schoolFallback?.alamatSekolah || base.identity.alamatSekolah,
+      // Nomor telepon ditiadakan pada kop rapor sesuai ketentuan sekolah
+      nomorTelepon: '',
       emailSekolah: idRaw.emailSekolah ?? schoolFallback?.emailSekolah ?? base.identity.emailSekolah,
       slogan: idRaw.slogan ?? base.identity.slogan,
       tempatPenerbitan: idRaw.tempatPenerbitan || base.identity.tempatPenerbitan,
@@ -75,6 +78,7 @@ export function mergeRaporSettings(raw: any, schoolFallback?: any): RaporSetting
     watermark: {
       ...base.watermark,
       ...(raw?.watermark || {}),
+      colorMode: raw?.watermark?.colorMode || base.watermark.colorMode || 'original',
     },
     kompetensiDasar:
       Array.isArray(raw?.kompetensiDasar) && raw.kompetensiDasar.length > 0
@@ -574,84 +578,126 @@ export async function deleteRaporRecord(docId: string): Promise<void> {
   await deleteDoc(doc(db, 'rapor_siswa', docId));
 }
 
+const parseNumericScore = (raw: unknown): number | null => {
+  if (raw === '' || raw === null || raw === undefined) return null;
+  const cleaned = String(raw).replace(',', '.').trim();
+  if (!cleaned) return null;
+  const n = Number(cleaned);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+};
+
+const collectScoresFromField = (field: unknown, out: number[]): void => {
+  if (field === null || field === undefined || field === '') return;
+  if (Array.isArray(field)) {
+    for (const item of field) {
+      const n = parseNumericScore(item);
+      if (n !== null) out.push(n);
+    }
+    return;
+  }
+  const n = parseNumericScore(field);
+  if (n !== null) out.push(n);
+};
+
 /**
- * Tarik nilai nyata dari koleksi `grades/{studentId}` yang sudah ada di aplikasi
+ * Hitung nilai akhir rapor per mata pelajaran sebagai RATA-RATA DARI SEMUA NILAI
+ * yang diinput guru (seluruh nilai tugas, seluruh UH, PTS/UTS, PAS/UAS).
+ * Dibulatkan maksimal 2 angka di belakang koma.
  */
-export async function pullGradesFromExistingDb(
-  studentId: string,
+export function computeStudentSubjectFinalScore(g: any): number | null {
+  if (!g || typeof g !== 'object') {
+    const direct = parseNumericScore(g);
+    return direct !== null ? Math.round((direct + Number.EPSILON) * 100) / 100 : null;
+  }
+
+  const allScores: number[] = [];
+  collectScoresFromField(g.tugas, allScores);
+  collectScoresFromField(g.ulanganHarian, allScores);
+
+  // PTS / UTS (hindari penghitungan ganda jika keduanya ada)
+  if (g.pts !== undefined && g.pts !== null && String(g.pts).trim() !== '') {
+    collectScoresFromField(g.pts, allScores);
+  } else if (g.uts !== undefined && g.uts !== null && String(g.uts).trim() !== '') {
+    collectScoresFromField(g.uts, allScores);
+  }
+
+  // PAS / UAS (hindari penghitungan ganda jika keduanya ada)
+  if (g.pas !== undefined && g.pas !== null && String(g.pas).trim() !== '') {
+    collectScoresFromField(g.pas, allScores);
+  } else if (g.uas !== undefined && g.uas !== null && String(g.uas).trim() !== '') {
+    collectScoresFromField(g.uas, allScores);
+  }
+
+  if (allScores.length === 0) return null;
+  const sum = allScores.reduce((acc, curr) => acc + curr, 0);
+  return Math.round(((sum / allScores.length) + Number.EPSILON) * 100) / 100;
+}
+
+const normalizeSubjectKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+const SUBJECT_ALIASES: Record<string, string[]> = {
+  pendidikanagamaislamdanbudipekerti: ['pai', 'pendidikanagama', 'pendidikanagamadanbudipekerti', 'agamaislam'],
+  pendidikanpancasila: ['ppkn', 'pkn', 'pancasiladankewarganegaraan', 'pancasila'],
+  bahasaindonesia: ['bindo', 'bindonesia', 'bahasaindo'],
+  matematika: ['mtk', 'math'],
+  ilmupengetahuanalamdansosial: ['ipas', 'ipa', 'ips', 'ilmupengetahuanalam', 'ilmupengetahuansosial'],
+  senirupa: ['sbdp', 'senibudaya', 'senibudayadanprakarya', 'seni'],
+  pendidikanjasmaniolahragadankesehatan: ['pjok', 'penjas', 'penjasorkes', 'olahraga'],
+  bahasajawa: ['bjawa', 'basajawa'],
+  bahasainggris: ['binggris', 'bing', 'english'],
+  budayabanyumasan: ['banyumasan', 'mulokbanyumasan'],
+  alislam: ['alislam', 'aqidah', 'akidah', 'akidahakhlak', 'aqidahakhlak'],
+  fiqih: ['fikih', 'fiqh'],
+  tarikh: ['ski', 'sejarahkebudayaanislam', 'sejarahislam'],
+  bahasaarab: ['barab', 'arab'],
+  alquranhadits: ['quranhadits', 'qurdis', 'alquranhadis', 'tahfidz', 'tahfiz'],
+};
+
+/**
+ * Petakan `gradesBySubject` dari koleksi `grades/{studentId}` ke map nilai Rapor (KD & Ciri Khusus)
+ */
+export function mapGradesBySubjectToRaporScores(
+  bySubject: Record<string, any> | undefined | null,
   settings: RaporSettingsData
-): Promise<{
+): {
   scoresKD: Record<string, number>;
   scoresCK: Record<string, number>;
   matchedCount: number;
-}> {
-  const snap = await getDoc(doc(db, 'grades', studentId));
-  if (!snap.exists()) {
+} {
+  if (!bySubject || typeof bySubject !== 'object') {
     return { scoresKD: {}, scoresCK: {}, matchedCount: 0 };
   }
-  const bySubject: Record<string, any> = snap.data()?.gradesBySubject || {};
-  const normalizeText = (s: string) =>
-    s.toLowerCase().replace(/[^a-z0-9]/g, '');
 
-  const extractFinalScore = (g: any): number | null => {
-    if (!g || typeof g !== 'object') return null;
-    const parts: number[] = [];
-    const avgTugas = calculateAverageTugas(g.tugas);
-    if (avgTugas !== null) parts.push(avgTugas);
-    if (Array.isArray(g.ulanganHarian)) {
-      const uhVals = g.ulanganHarian
-        .map((x: any) => parseFloat(String(x)))
-        .filter((n: number) => !Number.isNaN(n));
-      if (uhVals.length > 0) {
-        parts.push(uhVals.reduce((a: number, b: number) => a + b, 0) / uhVals.length);
-      }
-    }
-    const pts = parseFloat(String(g.pts ?? ''));
-    if (!Number.isNaN(pts)) parts.push(pts);
-    const pas = parseFloat(String(g.pas ?? ''));
-    if (!Number.isNaN(pas)) parts.push(pas);
-    if (parts.length === 0) return null;
-    const avg = parts.reduce((a, b) => a + b, 0) / parts.length;
-    return Math.round(avg * 10) / 10;
-  };
+  const sourceEntries = Object.entries(bySubject)
+    .map(([k, v]) => ({
+      rawKey: k,
+      normKey: normalizeSubjectKey(k),
+      score: computeStudentSubjectFinalScore(v),
+    }))
+    .filter((e): e is { rawKey: string; normKey: string; score: number } => e.score !== null && e.normKey.length > 0);
 
-  const sourceEntries = Object.entries(bySubject).map(([k, v]) => ({
-    rawKey: k,
-    normKey: normalizeText(k),
-    score: extractFinalScore(v),
-  })).filter((e) => e.score !== null);
+  if (sourceEntries.length === 0) {
+    return { scoresKD: {}, scoresCK: {}, matchedCount: 0 };
+  }
 
   const matchSubject = (targetName: string): number | null => {
-    const tNorm = normalizeText(targetName);
+    const tNorm = normalizeSubjectKey(targetName);
+    if (!tNorm) return null;
+
     const exact = sourceEntries.find((e) => e.normKey === tNorm);
-    if (exact && exact.score !== null) return exact.score;
+    if (exact) return exact.score;
 
-    // Sinonim umum nama mapel di aplikasi
-    const aliases: Record<string, string[]> = {
-      pendidikanagamaislamdanbudipekerti: ['pai', 'pendidikanagama', 'pendidikanagamadanbudipekerti', 'agamaislam'],
-      pendidikanpancasila: ['ppkn', 'pkn', 'pancasiladankewarganegaraan'],
-      bahasaindonesia: ['bindo', 'bindonesia'],
-      matematika: ['mtk', 'math'],
-      ilmupengetahuanalamdansosial: ['ipas', 'ipa', 'ips', 'ilmupengetahuanalam'],
-      senirupa: ['sbdp', 'senibudaya', 'senibudayadanprakarya'],
-      pendidikanjasmaniolahragadankesehatan: ['pjok', 'penjas', 'penjasorkes', 'olahraga'],
-      bahasajawa: ['bjawa', 'basajawa'],
-      bahasainggris: ['binggris', 'english'],
-      budayabanyumasan: ['banyumasan', 'mulokbanyumasan'],
-      alislam: ['alislam', 'aqidah', 'akidahakhlak'],
-      fiqih: ['fikih', 'fiqh'],
-      tarikh: ['ski', 'sejarahkebudayaanislam', 'sejarahislam'],
-      bahasaarab: ['barab', 'arab'],
-    };
+    const aliasList = SUBJECT_ALIASES[tNorm] || [];
+    const exactAlias = sourceEntries.find((e) => aliasList.includes(e.normKey));
+    if (exactAlias) return exactAlias.score;
 
-    const aliasList = aliases[tNorm] || [];
     const partial = sourceEntries.find(
       (e) =>
-        e.normKey.includes(tNorm) ||
-        tNorm.includes(e.normKey) ||
-        aliasList.some((a) => e.normKey === a || e.normKey.includes(a))
+        (e.normKey.length >= 3 && tNorm.includes(e.normKey)) ||
+        (tNorm.length >= 4 && e.normKey.includes(tNorm)) ||
+        aliasList.some((a) => a.length >= 3 && e.normKey.includes(a))
     );
-    return partial && partial.score !== null ? partial.score : null;
+    return partial ? partial.score : null;
   };
 
   const scoresKD: Record<string, number> = {};
@@ -674,6 +720,123 @@ export async function pullGradesFromExistingDb(
   }
 
   return { scoresKD, scoresCK, matchedCount };
+}
+
+/**
+ * Gabungkan nilai otomatis dari koleksi `grades` ke dokumen rapor draft secara live
+ * (tidak mengubah dokumen rapor yang sudah berstatus `final`).
+ * - Jika `overwriteExisting` true (default untuk sinkronisasi otomatis mapel tanpa edit manual),
+ *   nilai terbaru dari rata-rata tugas/UH/PTS/PAS langsung tampil di rapor.
+ */
+export function mergeAutoGradesIntoRaporRecord(
+  record: RaporRecord,
+  bySubject: Record<string, any> | undefined | null,
+  settings: RaporSettingsData,
+  options?: { overwriteManual?: boolean }
+): { record: RaporRecord; autoFilledCount: number; changed: boolean } {
+  if (record.status === 'final') {
+    return { record, autoFilledCount: 0, changed: false };
+  }
+
+  const mapped = mapGradesBySubjectToRaporScores(bySubject, settings);
+  if (mapped.matchedCount === 0) {
+    return { record, autoFilledCount: 0, changed: false };
+  }
+
+  const manualKeys = new Set<string>(
+    options?.overwriteManual ? [] : ((record as any).manualOverrides || [])
+  );
+
+  const flatKD = flattenSubjectIds(settings.kompetensiDasar);
+  const flatCK = flattenSubjectIds(settings.ciriKhusus);
+  const kkmByKD = new Map(flatKD.map((s) => [s.id, s.defaultKkm]));
+  const kkmByCK = new Map(flatCK.map((s) => [s.id, s.defaultKkm]));
+
+  const nextKD = { ...(record.scoresKD || {}) };
+  const nextCK = { ...(record.scoresCK || {}) };
+  let changed = false;
+  let autoFilledCount = 0;
+
+  for (const [id, score] of Object.entries(mapped.scoresKD)) {
+    if (manualKeys.has(`kd:${id}`)) continue;
+    const prev = nextKD[id];
+    const kkmVal = prev?.kkm !== '' && prev?.kkm !== undefined ? prev.kkm : (kkmByKD.get(id) ?? 70);
+    if (prev?.nilai !== score || prev?.kkm !== kkmVal) {
+      nextKD[id] = { kkm: kkmVal, nilai: score };
+      changed = true;
+    }
+    autoFilledCount++;
+  }
+
+  for (const [id, score] of Object.entries(mapped.scoresCK)) {
+    if (manualKeys.has(`ck:${id}`)) continue;
+    const prev = nextCK[id];
+    const kkmVal = prev?.kkm !== '' && prev?.kkm !== undefined ? prev.kkm : (kkmByCK.get(id) ?? 70);
+    if (prev?.nilai !== score || prev?.kkm !== kkmVal) {
+      nextCK[id] = { kkm: kkmVal, nilai: score };
+      changed = true;
+    }
+    autoFilledCount++;
+  }
+
+  if (!changed) {
+    return { record, autoFilledCount, changed: false };
+  }
+
+  return {
+    record: {
+      ...record,
+      scoresKD: nextKD,
+      scoresCK: nextCK,
+    },
+    autoFilledCount,
+    changed: true,
+  };
+}
+
+/**
+ * Listener realtime seluruh dokumen `grades` agar nilai Tugas/UH/PTS/PAS/Koreksi Foto
+ * langsung masuk otomatis ke modul rapor tanpa perlu klik tarik manual.
+ */
+export function subscribeGradesForRapor(
+  onChange: (gradesByStudentId: Record<string, Record<string, any>>) => void
+): () => void {
+  return onSnapshot(
+    collection(db, 'grades'),
+    (snap) => {
+      const map: Record<string, Record<string, any>> = {};
+      snap.forEach((d) => {
+        const data = d.data() || {};
+        const sid = String(data.studentId || d.id || '').trim();
+        if (sid && data.gradesBySubject && typeof data.gradesBySubject === 'object') {
+          map[sid] = data.gradesBySubject;
+        }
+      });
+      onChange(map);
+    },
+    (err) => {
+      console.warn('subscribeGradesForRapor error:', err);
+    }
+  );
+}
+
+/**
+ * Tarik nilai nyata dari koleksi `grades/{studentId}` yang sudah ada di aplikasi
+ */
+export async function pullGradesFromExistingDb(
+  studentId: string,
+  settings: RaporSettingsData
+): Promise<{
+  scoresKD: Record<string, number>;
+  scoresCK: Record<string, number>;
+  matchedCount: number;
+}> {
+  const snap = await getDoc(doc(db, 'grades', studentId));
+  if (!snap.exists()) {
+    return { scoresKD: {}, scoresCK: {}, matchedCount: 0 };
+  }
+  const bySubject: Record<string, any> = snap.data()?.gradesBySubject || {};
+  return mapGradesBySubjectToRaporScores(bySubject, settings);
 }
 
 /**

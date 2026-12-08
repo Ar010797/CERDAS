@@ -15,33 +15,45 @@ export function normalizeScore(score: number, maxScore: number = 100): number {
  */
 export function calculateAverageTugas(tugas: string[] | string | number | undefined | null): number | null {
   if (tugas === undefined || tugas === null) return null;
-  
+  const parseNum = (v: unknown) => parseFloat(String(v).replace(',', '.').trim());
+
   if (Array.isArray(tugas)) {
     const validScores = tugas
-      .map(t => parseFloat(String(t).trim()))
-      .filter(n => !isNaN(n) && n >= 0);
+      .map(parseNum)
+      .filter(n => Number.isFinite(n) && n >= 0);
     if (validScores.length === 0) return null;
     const sum = validScores.reduce((acc, curr) => acc + curr, 0);
-    return Math.round((sum / validScores.length) * 10) / 10;
+    return Math.round(((sum / validScores.length) + Number.EPSILON) * 100) / 100;
   }
-  
-  const num = parseFloat(String(tugas).trim());
-  return isNaN(num) ? null : num;
+
+  const num = parseNum(tugas);
+  return Number.isFinite(num) ? Math.round((num + Number.EPSILON) * 100) / 100 : null;
 }
 
 /**
- * Format tampilan nilai tugas untuk tabel rapot dan cetak PDF
+ * Format tampilan nilai tugas untuk tabel rapot dan cetak PDF (maks 2 angka desimal)
  */
 export function formatTugasDisplay(tugas: string[] | string | number | undefined | null): string {
   if (tugas === undefined || tugas === null) return '-';
+  const fmt = (n: number) =>
+    (Math.round((n + Number.EPSILON) * 100) / 100)
+      .toFixed(2)
+      .replace(/\.?0+$/, '')
+      .replace('.', ',');
   if (Array.isArray(tugas)) {
     const valid = tugas.filter(t => String(t).trim() !== '');
     if (valid.length === 0) return '-';
-    if (valid.length === 1) return valid[0];
+    if (valid.length === 1) {
+      const n = parseFloat(String(valid[0]).replace(',', '.').trim());
+      return Number.isFinite(n) ? fmt(n) : String(valid[0]).trim();
+    }
     const avg = calculateAverageTugas(tugas);
-    return `${avg !== null ? avg : valid[0]} (${valid.length} tugas)`;
+    return `${avg !== null ? fmt(avg) : valid[0]} (${valid.length} tugas)`;
   }
-  return String(tugas).trim() || '-';
+  const s = String(tugas).trim();
+  if (!s) return '-';
+  const n = parseFloat(s.replace(',', '.'));
+  return Number.isFinite(n) ? fmt(n) : s;
 }
 
 /**

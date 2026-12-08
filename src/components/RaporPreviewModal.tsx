@@ -19,6 +19,8 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { formatTugasDisplay } from '../lib/gradeSync';
 import { getPrincipalForClass } from '../lib/schoolClasses';
+import { formatScoreId } from '../lib/raporTypes';
+import { computeStudentSubjectFinalScore } from '../lib/raporService';
 
 export interface RaporStudentInfo {
   id?: string;
@@ -80,55 +82,33 @@ export default function RaporPreviewModal({
     return Number(schoolSettings?.kkmGlobal) || 75;
   };
 
-  // Hitung data tabel nilai
+  // Hitung data tabel nilai (nilai akhir = rata-rata dari SEMUA nilai tugas, UH, PTS, PAS yang diinput guru, maks 2 desimal)
   const tableRows = useMemo(() => {
     return subjects.map((subj, idx) => {
       const g = gradesData[subj] || {};
       const kkm = getSubjectKKM(subj);
 
-      // Handle tugas
-      let tugasDisplay = '-';
-      let tugasNum: number | null = null;
-      if (Array.isArray(g.tugas)) {
-        tugasDisplay = formatTugasDisplay(g.tugas);
-        const validScores = g.tugas.map((t: any) => parseFloat(t)).filter((t: number) => !isNaN(t));
-        if (validScores.length > 0) {
-          tugasNum = validScores.reduce((a: number, b: number) => a + b, 0) / validScores.length;
-        }
-      } else if (g.tugas !== undefined && g.tugas !== null && g.tugas !== '') {
-        tugasDisplay = formatTugasDisplay(g.tugas);
-        const parsed = parseFloat(String(g.tugas));
-        if (!isNaN(parsed)) tugasNum = parsed;
-      }
+      const tugasDisplay = formatTugasDisplay(g.tugas);
 
-      // Handle UH jika ada
       let uhDisplay = '-';
-      let uhNum: number | null = null;
       if (Array.isArray(g.ulanganHarian)) {
-        const validUH = g.ulanganHarian.map((t: any) => parseFloat(t)).filter((t: number) => !isNaN(t));
+        const validUH = g.ulanganHarian
+          .map((t: any) => parseFloat(String(t).replace(',', '.').trim()))
+          .filter((t: number) => Number.isFinite(t));
         if (validUH.length > 0) {
-          uhNum = validUH.reduce((a: number, b: number) => a + b, 0) / validUH.length;
-          uhDisplay = uhNum.toFixed(1);
+          const uhAvg = validUH.reduce((a: number, b: number) => a + b, 0) / validUH.length;
+          uhDisplay = formatScoreId(uhAvg, 2);
         }
       }
 
       const ptsStr = g.pts !== undefined && g.pts !== null ? String(g.pts).trim() : '';
       const pasStr = g.pas !== undefined && g.pas !== null ? String(g.pas).trim() : '';
-      const ptsNum = ptsStr !== '' && !isNaN(parseFloat(ptsStr)) ? parseFloat(ptsStr) : null;
-      const pasNum = pasStr !== '' && !isNaN(parseFloat(pasStr)) ? parseFloat(pasStr) : null;
+      const ptsNum = ptsStr !== '' ? parseFloat(ptsStr.replace(',', '.')) : NaN;
+      const pasNum = pasStr !== '' ? parseFloat(pasStr.replace(',', '.')) : NaN;
+      const ptsDisplay = Number.isFinite(ptsNum) ? formatScoreId(ptsNum, 2) : '-';
+      const pasDisplay = Number.isFinite(pasNum) ? formatScoreId(pasNum, 2) : '-';
 
-      // Hitung Nilai Akhir
-      const validComponents: number[] = [];
-      if (tugasNum !== null) validComponents.push(tugasNum);
-      if (uhNum !== null) validComponents.push(uhNum);
-      if (ptsNum !== null) validComponents.push(ptsNum);
-      if (pasNum !== null) validComponents.push(pasNum);
-
-      let finalScore: number | null = null;
-      if (validComponents.length > 0) {
-        finalScore = Math.round((validComponents.reduce((a, b) => a + b, 0) / validComponents.length) * 10) / 10;
-      }
-
+      const finalScore = computeStudentSubjectFinalScore(g);
       const isPassed = finalScore !== null ? finalScore >= kkm : null;
 
       return {
@@ -137,9 +117,10 @@ export default function RaporPreviewModal({
         kkm,
         tugasDisplay,
         uhDisplay,
-        pts: ptsStr || '-',
-        pas: pasStr || '-',
-        finalScore: finalScore !== null ? finalScore : '-',
+        pts: ptsDisplay,
+        pas: pasDisplay,
+        finalScoreNum: finalScore,
+        finalScore: finalScore !== null ? formatScoreId(finalScore, 2) : '-',
         isPassed
       };
     });
@@ -148,11 +129,11 @@ export default function RaporPreviewModal({
   // Statistik nilai rapor
   const summaryStats = useMemo(() => {
     const finalScores = tableRows
-      .map(r => typeof r.finalScore === 'number' ? r.finalScore : null)
+      .map(r => r.finalScoreNum)
       .filter((n): n is number => n !== null);
 
     const average = finalScores.length > 0
-      ? (finalScores.reduce((a, b) => a + b, 0) / finalScores.length).toFixed(1)
+      ? formatScoreId(finalScores.reduce((a, b) => a + b, 0) / finalScores.length, 2)
       : '-';
 
     const passedCount = tableRows.filter(r => r.isPassed === true).length;
@@ -166,165 +147,198 @@ export default function RaporPreviewModal({
     };
   }, [tableRows, subjects]);
 
-  // Generate jsPDF instance
+  // Generate jsPDF instance (otomatis menyesuaikan skala agar SELALU 1 halaman A4 rapi)
   const buildPdf = () => {
-    const pdf = new jsPDF();
     const namaSekolah = (schoolSettings?.namaSekolah || 'SEKOLAH').toUpperCase();
-
-    // 1. KOP SEKOLAH
-    pdf.setFontSize(16);
-    pdf.setFont('helvetica', 'bold');
-    pdf.setTextColor(30, 41, 59);
-    pdf.text(namaSekolah, 105, 20, { align: 'center' });
-
-    pdf.setFontSize(12);
-    pdf.setTextColor(71, 85, 105);
-    pdf.text('LAPORAN HASIL BELAJAR (RAPOR PESERTA DIDIK)', 105, 28, { align: 'center' });
-
-    pdf.setDrawColor(30, 41, 59);
-    pdf.setLineWidth(0.6);
-    pdf.line(20, 32, 190, 32);
-    pdf.setLineWidth(0.2);
-    pdf.line(20, 33.2, 190, 33.2);
-
-    // 2. DATA IDENTITAS SISWA
-    pdf.setFontSize(10);
-    pdf.setFont('helvetica', 'bold');
-    pdf.setTextColor(30, 41, 59);
-    pdf.text('Nama Peserta Didik', 20, 44);
-    pdf.text(`: ${student.name || '-'}`, 70, 44);
-    pdf.text('Nomor Induk / NISN', 20, 51);
-    pdf.text(`: ${student.absen_number || '-'} / ${student.nisn || '-'}`, 70, 51);
-
-    pdf.text('Kelas', 130, 44);
-    pdf.text(`: ${student.classId || '-'}`, 160, 44);
-    pdf.text('Tahun Ajaran', 130, 51);
-    pdf.text(`: ${resolvedAcademicYear}`, 160, 51);
-
-    // 3. TABEL NILAI
+    const alamatSekolah = String(schoolSettings?.alamatSekolah || '').trim();
     const tableBody = tableRows.map(r => [
       r.no.toString(),
       r.subject,
       r.kkm.toString(),
       r.tugasDisplay,
+      r.uhDisplay,
       r.pts,
       r.pas,
-      r.finalScore.toString()
+      r.finalScore
     ]);
-
     if (tableBody.length === 0) {
-      tableBody.push(['-', 'Belum ada mata pelajaran', '-', '-', '-', '-', '-']);
+      tableBody.push(['-', 'Belum ada mata pelajaran', '-', '-', '-', '-', '-', '-']);
     }
 
-    autoTable(pdf, {
-      startY: 62,
-      head: [['No', 'Mata Pelajaran', 'KKM', 'Nilai Tugas', 'PTS', 'PAS', 'Nilai Akhir']],
-      body: tableBody,
-      theme: 'grid',
-      headStyles: {
-        fillColor: [79, 70, 229],
-        textColor: 255,
-        fontStyle: 'bold',
-        halign: 'center'
-      },
-      styles: {
-        fontSize: 9,
-        cellPadding: 2.8
-      },
-      columnStyles: {
-        0: { cellWidth: 10, halign: 'center' },
-        1: { cellWidth: 54 },
-        2: { cellWidth: 16, halign: 'center' },
-        3: { cellWidth: 38, halign: 'center' },
-        4: { cellWidth: 20, halign: 'center' },
-        5: { cellWidth: 20, halign: 'center' },
-        6: { cellWidth: 22, halign: 'center', fontStyle: 'bold' }
+    const renderWithScale = (d: number) => {
+      const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4', compress: true });
+      const pageH = 297;
+      const footerY = pageH - 8;
+
+      // Watermark teks berwarna hijau zamrud sangat lembut di lapisan belakang
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(28);
+      pdf.setTextColor(218, 240, 232);
+      pdf.text(namaSekolah, 105, 150, { align: 'center', angle: 30, baseline: 'middle' });
+
+      // 1. KOP SEKOLAH (alamat sesuai input, TANPA nomor telepon)
+      let y = 14 * d + 3;
+      pdf.setFontSize(14.5 * Math.max(0.8, d));
+      pdf.setFont('helvetica', 'bold');
+      pdf.setTextColor(30, 41, 59);
+      pdf.text(namaSekolah, 105, y, { align: 'center' });
+      y += 6 * Math.max(0.75, d);
+
+      pdf.setFontSize(10.5 * Math.max(0.8, d));
+      pdf.setTextColor(51, 65, 85);
+      pdf.text('LAPORAN HASIL BELAJAR (RAPOR PESERTA DIDIK)', 105, y, { align: 'center' });
+      y += 4.5 * Math.max(0.75, d);
+
+      if (alamatSekolah) {
+        pdf.setFont('helvetica', 'normal');
+        pdf.setFontSize(8.2 * Math.max(0.8, d));
+        pdf.setTextColor(71, 85, 105);
+        const addrLines = pdf.splitTextToSize(alamatSekolah, 165);
+        pdf.text(addrLines, 105, y, { align: 'center' });
+        y += addrLines.length * (3.5 * Math.max(0.75, d)) + 0.8;
       }
-    });
 
-    const finalY = (pdf as any).lastAutoTable?.finalY || 100;
+      pdf.setDrawColor(30, 41, 59);
+      pdf.setLineWidth(0.55);
+      pdf.line(15, y, 195, y);
+      pdf.setLineWidth(0.2);
+      pdf.line(15, y + 1.1, 195, y + 1.1);
+      y += 7 * d + 1.5;
 
-    // Check page break for signature
-    if (finalY > 225) {
-      pdf.addPage();
-    }
-    const signatureY = finalY > 225 ? 25 : finalY + 16;
+      // 2. DATA IDENTITAS SISWA
+      pdf.setFontSize(9.2 * Math.max(0.78, d));
+      pdf.setFont('helvetica', 'bold');
+      pdf.setTextColor(30, 41, 59);
+      const idStep = 5.4 * Math.max(0.75, d);
+      pdf.text('Nama Peserta Didik', 15, y);
+      pdf.text(`: ${student.name || '-'}`, 56, y);
+      pdf.text('Kelas', 132, y);
+      pdf.text(`: ${student.classId || '-'}`, 160, y);
 
-    // 4. BLOK TANDA TANGAN & PENGESAHAN
-    pdf.setFont('helvetica', 'normal');
-    pdf.setFontSize(9.5);
-    pdf.setTextColor(30, 41, 59);
+      pdf.text('Nomor Induk / NISN', 15, y + idStep);
+      pdf.text(`: ${student.absen_number || '-'} / ${student.nisn || '-'}`, 56, y + idStep);
+      pdf.text('Tahun Ajaran', 132, y + idStep);
+      pdf.text(`: ${resolvedAcademicYear}`, 160, y + idStep);
 
-    const principalInfo = getPrincipalForClass(student.classId, schoolSettings);
+      const tableStartY = y + idStep + 6 * d + 1;
 
-    // Kiri: Kepala Sekolah / Madrasah
-    pdf.text('Mengetahui,', 45, signatureY, { align: 'center' });
-    pdf.text(principalInfo.roleTitle, 45, signatureY + 6, { align: 'center' });
+      // 3. TABEL NILAI
+      autoTable(pdf, {
+        startY: tableStartY,
+        margin: { left: 15, right: 15, bottom: 12 },
+        head: [['No', 'Mata Pelajaran', 'KKM', 'Tugas', 'UH', 'PTS', 'PAS', 'Nilai Akhir']],
+        body: tableBody,
+        theme: 'grid',
+        headStyles: {
+          fillColor: [5, 150, 105],
+          textColor: 255,
+          fontStyle: 'bold',
+          halign: 'center',
+          fontSize: Math.max(6.2, 8.6 * d),
+          cellPadding: Math.max(0.7, 2.0 * d),
+        },
+        styles: {
+          fontSize: Math.max(6.0, 8.4 * d),
+          cellPadding: Math.max(0.6, 2.2 * d),
+          fillColor: false as any,
+          textColor: [15, 23, 42],
+        },
+        columnStyles: {
+          0: { cellWidth: 9, halign: 'center' },
+          1: { cellWidth: 53 },
+          2: { cellWidth: 14, halign: 'center' },
+          3: { cellWidth: 32, halign: 'center' },
+          4: { cellWidth: 17, halign: 'center' },
+          5: { cellWidth: 16, halign: 'center' },
+          6: { cellWidth: 16, halign: 'center' },
+          7: { cellWidth: 23, halign: 'center', fontStyle: 'bold' }
+        }
+      });
 
-    // Bubuhkan TTD Digital Kepala Sekolah jika ada
-    if (principalInfo.signature) {
-      try {
-        pdf.addImage(principalInfo.signature, 'PNG', 31, signatureY + 7, 28, 16);
-      } catch (err) {
-        console.warn('TTD digital embed note:', err);
+      const finalY = (pdf as any).lastAutoTable?.finalY || tableStartY + 40;
+      const sigGap = Math.max(6, 12 * d);
+      const signatureY = finalY + sigGap;
+      const sigBlockH = Math.max(22, 31 * d);
+      const sigImgH = Math.max(9, 15 * d);
+      const sigImgW = sigImgH * 1.75;
+
+      // 4. BLOK TANDA TANGAN & PENGESAHAN (tetap di halaman 1)
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(Math.max(7.0, 9.0 * d));
+      pdf.setTextColor(30, 41, 59);
+
+      const principalInfo = getPrincipalForClass(student.classId, schoolSettings);
+      const roleOffset = Math.max(3.8, 5.2 * d);
+      const nameOffset = Math.max(16, 23 * d);
+      const nipOffset = nameOffset + Math.max(3.5, 4.8 * d);
+
+      pdf.text('Mengetahui,', 46, signatureY, { align: 'center' });
+      pdf.text(principalInfo.roleTitle, 46, signatureY + roleOffset, { align: 'center' });
+
+      if (principalInfo.signature) {
+        try {
+          pdf.addImage(principalInfo.signature, 'PNG', 46 - sigImgW / 2, signatureY + roleOffset + 1, sigImgW, sigImgH);
+        } catch (err) {
+          console.warn('TTD digital embed note:', err);
+        }
+      }
+      if (principalInfo.stamp) {
+        try {
+          const stSize = Math.max(12, 19 * d);
+          pdf.addImage(principalInfo.stamp, 'PNG', 46 - sigImgW / 2 - 5, signatureY + roleOffset, stSize, stSize);
+        } catch (err) {
+          console.warn('Stempel embed note:', err);
+        }
+      }
+
+      pdf.setFont('helvetica', 'bold');
+      pdf.text(principalInfo.name || '________________________', 46, signatureY + nameOffset, { align: 'center' });
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(Math.max(6.4, 8.0 * d));
+      pdf.text(
+        principalInfo.nip && principalInfo.nip !== '-' ? `NIP. ${principalInfo.nip}` : 'NIP. __________________',
+        46,
+        signatureY + nipOffset,
+        { align: 'center' }
+      );
+
+      const formattedDate = new Date().toLocaleDateString('id-ID', {
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric'
+      });
+
+      pdf.setFontSize(Math.max(7.0, 9.0 * d));
+      pdf.text(`${schoolSettings?.namaSekolah || 'Sekolah'}, ${formattedDate}`, 156, signatureY, { align: 'center' });
+      pdf.text('Wali Kelas', 156, signatureY + roleOffset, { align: 'center' });
+      pdf.setFont('helvetica', 'bold');
+      pdf.text(resolvedTeacherName, 156, signatureY + nameOffset, { align: 'center' });
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(Math.max(6.4, 8.0 * d));
+      pdf.text('NIP. __________________', 156, signatureY + nipOffset, { align: 'center' });
+
+      pdf.setFontSize(7.2);
+      pdf.setTextColor(148, 163, 184);
+      pdf.text(
+        `Dokumen Rapor Digital • ${namaSekolah} • Dicetak tanggal ${formattedDate}`,
+        105,
+        footerY,
+        { align: 'center' }
+      );
+
+      return { pdf, bottomY: signatureY + sigBlockH, maxY: footerY - 4 };
+    };
+
+    const densities = [1.0, 0.92, 0.85, 0.78, 0.72, 0.66, 0.6, 0.54, 0.48, 0.42];
+    let lastAttempt = renderWithScale(densities[0]);
+    for (const d of densities) {
+      const attempt = renderWithScale(d);
+      lastAttempt = attempt;
+      if (attempt.pdf.getNumberOfPages() === 1 && attempt.bottomY <= attempt.maxY) {
+        return attempt.pdf;
       }
     }
-
-    // Bubuhkan Stempel Sekolah jika ada
-    if (principalInfo.stamp) {
-      try {
-        pdf.addImage(principalInfo.stamp, 'PNG', 24, signatureY + 6, 22, 22);
-      } catch (err) {
-        console.warn('Stempel embed note:', err);
-      }
-    }
-
-    pdf.setFont('helvetica', 'bold');
-    pdf.text(
-      principalInfo.name || '________________________',
-      45,
-      signatureY + 25,
-      { align: 'center' }
-    );
-    pdf.setFont('helvetica', 'normal');
-    pdf.setFontSize(8.5);
-    pdf.text(
-      principalInfo.nip && principalInfo.nip !== '-'
-        ? `NIP. ${principalInfo.nip}`
-        : 'NIP. __________________',
-      45,
-      signatureY + 30,
-      { align: 'center' }
-    );
-
-    // Kanan: Wali Kelas
-    const formattedDate = new Date().toLocaleDateString('id-ID', {
-      day: 'numeric',
-      month: 'long',
-      year: 'numeric'
-    });
-
-    pdf.setFontSize(9.5);
-    pdf.text(`${schoolSettings?.namaSekolah || 'Sekolah'}, ${formattedDate}`, 155, signatureY, { align: 'center' });
-    pdf.text('Wali Kelas', 155, signatureY + 6, { align: 'center' });
-
-    pdf.setFont('helvetica', 'bold');
-    pdf.text(resolvedTeacherName, 155, signatureY + 25, { align: 'center' });
-    pdf.setFont('helvetica', 'normal');
-    pdf.setFontSize(8.5);
-    pdf.text('NIP. __________________', 155, signatureY + 30, { align: 'center' });
-
-    // Footer catatan
-    pdf.setFontSize(7.5);
-    pdf.setTextColor(148, 163, 184);
-    pdf.text(
-      `Dokumen Rapor Digital • Diterbitkan secara resmi oleh ${namaSekolah} • Dicetak tanggal ${formattedDate}`,
-      105,
-      287,
-      { align: 'center' }
-    );
-
-    return pdf;
+    return lastAttempt.pdf;
   };
 
   // Generate blob URL untuk pratinjau saat modal dibuka

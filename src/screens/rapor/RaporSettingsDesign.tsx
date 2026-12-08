@@ -25,6 +25,7 @@ import {
   RaporSemester,
   RaporSettingsData,
   RaporSignatureRecord,
+  WatermarkColorMode,
   WatermarkType,
 } from '../../lib/raporTypes';
 import {
@@ -39,10 +40,15 @@ import RaporDocumentView from '../../components/rapor/RaporDocumentView';
 type DesignTab = 'identitas' | 'logo' | 'watermark' | 'mapel';
 
 const WATERMARK_COLORS = [
-  { label: 'Abu Sangat Muda', hex: '#cbd5e1' },
+  { label: 'Hijau Zamrud', hex: '#059669' },
+  { label: 'Hijau Islami', hex: '#15803d' },
+  { label: 'Teal Elegan', hex: '#0f766e' },
+  { label: 'Biru Resmi', hex: '#1d4ed8' },
+  { label: 'Biru Langit', hex: '#0284c7' },
+  { label: 'Emas / Amber', hex: '#b45309' },
+  { label: 'Ungu Akademik', hex: '#6d28d9' },
+  { label: 'Merah Marun', hex: '#9f1239' },
   { label: 'Abu Muda Resmi', hex: '#9ca3af' },
-  { label: 'Abu Sedang', hex: '#6b7280' },
-  { label: 'Abu Gelap Tipis', hex: '#4b5563' },
 ];
 
 export default function RaporSettingsDesign() {
@@ -441,7 +447,7 @@ export default function RaporSettingsDesign() {
 
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                    Alamat Lengkap Sekolah
+                    Alamat Lengkap Sekolah (Tampil di Header Kop & Identitas Rapor)
                   </label>
                   <textarea
                     rows={2}
@@ -455,27 +461,12 @@ export default function RaporSettingsDesign() {
                     placeholder="Jln. Dipawikrama Komplek Islamic Centre, Kotayasa RT 01/2, Sumbang"
                     className="w-full px-3.5 py-2.5 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-none"
                   />
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                    Alamat ini otomatis tampil pada header kop rapor & bagian identitas. Nomor telepon ditiadakan agar kop rapor ringkas dan rapi.
+                  </p>
                 </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                    Nomor Telepon / Kontak (Opsional)
-                  </label>
-                  <input
-                    type="text"
-                    value={settings.identity.nomorTelepon}
-                    onChange={(e) =>
-                      setSettings((p) => ({
-                        ...p,
-                        identity: { ...p.identity, nomorTelepon: e.target.value },
-                      }))
-                    }
-                    placeholder="Kosongkan agar kop tetap ringkas"
-                    className="w-full px-3.5 py-2.5 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  />
-                </div>
-
-                <div>
+                <div className="sm:col-span-2">
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                     Email Sekolah (Opsional)
                   </label>
@@ -488,7 +479,7 @@ export default function RaporSettingsDesign() {
                         identity: { ...p.identity, emailSekolah: e.target.value },
                       }))
                     }
-                    placeholder="Kosongkan jika tidak ditampilkan"
+                    placeholder="Kosongkan jika tidak ditampilkan di kop rapor"
                     className="w-full px-3.5 py-2.5 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   />
                 </div>
@@ -791,7 +782,7 @@ export default function RaporSettingsDesign() {
                     Pengaturan Watermark Rapor
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Watermark menggunakan warna abu-abu sangat muda di lapisan belakang agar tetap halus saat dicetak hitam putih dan tidak mengganggu teks.
+                    Watermark tampil berwarna lembut di lapisan belakang rapor (warna asli logo atau warna pilihan Anda) tanpa mengganggu keterbacaan teks &amp; tabel.
                   </p>
                 </div>
                 <label className="inline-flex items-center gap-2 cursor-pointer shrink-0 pt-0.5">
@@ -986,11 +977,46 @@ export default function RaporSettingsDesign() {
                         </div>
                       </div>
 
+                      {(settings.watermark.type === 'logo' || settings.watermark.type === 'logo_and_text') && (
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                            Mode Warna Logo / Gambar Watermark
+                          </label>
+                          <div className="inline-flex p-1 bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg w-full">
+                            {(
+                              [
+                                { id: 'original', label: 'Warna Asli Logo (Lembut)' },
+                                { id: 'tinted', label: 'Warnai Sesuai Pilihan' },
+                                { id: 'grayscale', label: 'Abu-abu Resmi' },
+                              ] as Array<{ id: WatermarkColorMode; label: string }>
+                            ).map((mode) => (
+                              <button
+                                key={mode.id}
+                                type="button"
+                                onClick={() =>
+                                  setSettings((p) => ({
+                                    ...p,
+                                    watermark: { ...p.watermark, colorMode: mode.id },
+                                  }))
+                                }
+                                className={`flex-1 py-1.5 px-2 text-xs font-medium rounded-md cursor-pointer ${
+                                  (settings.watermark.colorMode || 'original') === mode.id
+                                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-2xs'
+                                    : 'text-slate-600 dark:text-slate-400'
+                                }`}
+                              >
+                                {mode.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
                       <div>
                         <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                          Warna Teks (Abu-abu Resmi)
+                          Pilihan Warna Watermark
                         </label>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           {WATERMARK_COLORS.map((c) => (
                             <button
                               key={c.hex}
@@ -999,10 +1025,18 @@ export default function RaporSettingsDesign() {
                               onClick={() =>
                                 setSettings((p) => ({
                                   ...p,
-                                  watermark: { ...p.watermark, color: c.hex },
+                                  watermark: {
+                                    ...p.watermark,
+                                    color: c.hex,
+                                    colorMode:
+                                      (p.watermark.type === 'logo' || p.watermark.type === 'logo_and_text') &&
+                                      p.watermark.colorMode === 'grayscale'
+                                        ? 'tinted'
+                                        : p.watermark.colorMode || 'original',
+                                  },
                                 }))
                               }
-                              className={`w-7 h-7 rounded-md border cursor-pointer ${
+                              className={`w-7 h-7 rounded-md border cursor-pointer transition-transform hover:scale-105 ${
                                 settings.watermark.color === c.hex
                                   ? 'ring-2 ring-indigo-600 border-white'
                                   : 'border-slate-300'
@@ -1012,7 +1046,7 @@ export default function RaporSettingsDesign() {
                           ))}
                           <input
                             type="color"
-                            value={settings.watermark.color || '#9ca3af'}
+                            value={settings.watermark.color || '#059669'}
                             onChange={(e) =>
                               setSettings((p) => ({
                                 ...p,
@@ -1020,7 +1054,7 @@ export default function RaporSettingsDesign() {
                               }))
                             }
                             className="w-7 h-7 rounded border border-slate-300 cursor-pointer p-0"
-                            title="Pilih warna lain"
+                            title="Pilih warna kustom"
                           />
                         </div>
                       </div>
@@ -1052,15 +1086,15 @@ export default function RaporSettingsDesign() {
                         <div className="flex justify-between text-xs text-slate-600 dark:text-slate-400 mb-1">
                           <span>Transparansi</span>
                           <span className="tabular-nums font-medium">
-                            {Math.round((settings.watermark.opacity ?? 0.06) * 100)}%
+                            {Math.round((settings.watermark.opacity ?? 0.12) * 100)}%
                           </span>
                         </div>
                         <input
                           type="range"
-                          min={2}
-                          max={20}
+                          min={3}
+                          max={30}
                           step={1}
-                          value={Math.round((settings.watermark.opacity ?? 0.06) * 100)}
+                          value={Math.round((settings.watermark.opacity ?? 0.12) * 100)}
                           onChange={(e) =>
                             setSettings((p) => ({
                               ...p,

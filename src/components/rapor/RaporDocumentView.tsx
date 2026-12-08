@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   RaporPaperSize,
   RaporRecord,
@@ -14,6 +14,7 @@ import {
   formatSummaryScoreId,
 } from '../../lib/raporTypes';
 import { isMtsClass } from '../../lib/schoolClasses';
+import { makeFaintWatermarkDataUrl } from '../../lib/signatureProcessor';
 
 export interface RaporDocumentViewProps {
   record: RaporRecord;
@@ -131,10 +132,76 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
   const wmImgSrc = watermark.useSchoolLogo ? logo.imageUrl : watermark.customImageUrl;
   const showWatermark = watermark.enabled && watermark.type !== 'none';
   const wmAngle = watermark.position === 'diagonal' ? (watermark.rotation || -30) : watermark.rotation;
+  const wmColorMode = watermark.colorMode || 'original';
+  const wmColorHex = watermark.color || '#059669';
+  const wmOpacity = Math.max(0.03, Math.min(0.3, watermark.opacity ?? 0.12));
   const wmLabel =
     watermark.type === 'school_name'
       ? identity.namaSekolah.toUpperCase()
       : watermark.customText || identity.namaSekolah.toUpperCase();
+
+  // Jika mode warna gambar watermark 'tinted', proses warna secara halus di canvas
+  const [tintedWmUrl, setTintedWmUrl] = useState<string>('');
+  useEffect(() => {
+    let active = true;
+    if (
+      !showWatermark ||
+      !wmImgSrc ||
+      wmColorMode !== 'tinted' ||
+      (watermark.type !== 'logo' && watermark.type !== 'logo_and_text')
+    ) {
+      setTintedWmUrl('');
+      return;
+    }
+    makeFaintWatermarkDataUrl(wmImgSrc, 1, {
+      colorMode: 'tinted',
+      tintHex: wmColorHex,
+      preserveFullAlpha: true,
+    }).then((res) => {
+      if (active) setTintedWmUrl(res?.dataUrl || '');
+    });
+    return () => {
+      active = false;
+    };
+  }, [showWatermark, wmImgSrc, wmColorMode, wmColorHex, watermark.type]);
+
+  // Pengukuran otomatis agar seluruh konten + footer SELALU pas di 1 halaman kertas (A4 / F4)
+  const sheetRef = useRef<HTMLElement | null>(null);
+  const contentBoxRef = useRef<HTMLDivElement | null>(null);
+  const [autoFitScale, setAutoFitScale] = useState<number>(1);
+
+  useLayoutEffect(() => {
+    const sheetEl = sheetRef.current;
+    const innerEl = contentBoxRef.current;
+    if (!sheetEl || !innerEl) return;
+
+    const recalc = () => {
+      const style = window.getComputedStyle(sheetEl);
+      const padTop = parseFloat(style.paddingTop) || 0;
+      const padBottom = parseFloat(style.paddingBottom) || 0;
+      const availH = sheetEl.clientHeight - padTop - padBottom;
+      const naturalH = innerEl.scrollHeight;
+      if (availH > 50 && naturalH > availH + 1) {
+        const nextScale = Math.max(0.52, Math.floor((availH / naturalH) * 1000) / 1000);
+        setAutoFitScale((prev) => (Math.abs(prev - nextScale) > 0.004 ? nextScale : prev));
+      } else {
+        setAutoFitScale((prev) => (prev !== 1 ? 1 : prev));
+      }
+    };
+
+    recalc();
+    const rafId = requestAnimationFrame(recalc);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(recalc);
+      ro.observe(innerEl);
+      ro.observe(sheetEl);
+    }
+    return () => {
+      cancelAnimationFrame(rafId);
+      if (ro) ro.disconnect();
+    };
+  }, [paperSize, itemsKD, itemsCK, akhlakAspects, hafalanAspects, record, identity, logo]);
 
   const issuePlace = record.pengesahan?.tempat || identity.tempatPenerbitan || 'Kotayasa';
   const issueDateRaw =
@@ -158,44 +225,46 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
   const logoHeightPx = `${Math.round(((logo.widthMm || 27) / Math.max(0.25, logo.aspectRatio || 1)) * 10) / 10}mm`;
 
   // Dimensi kertas dalam CSS mm
-  const fontBase = isF4 ? '9.8pt' : '9.2pt';
-  const cellPad = isF4 ? '2.1mm 2.2mm' : '1.45mm 2mm';
+  const fontBase = isF4 ? '9.6pt' : '8.9pt';
+  const cellPad = isF4 ? '1.85mm 2.1mm' : '1.25mm 1.9mm';
 
   const wrapperStyle: React.CSSProperties =
     scale !== 1
       ? {
           width: `calc(${pageWidthMm}mm * ${scale})`,
-          minHeight: `calc(${pageHeightMm}mm * ${scale})`,
+          height: `calc(${pageHeightMm}mm * ${scale})`,
           overflow: 'hidden',
         }
       : {
           width: `${pageWidthMm}mm`,
-          minHeight: `${pageHeightMm}mm`,
+          height: `${pageHeightMm}mm`,
+          overflow: 'hidden',
         };
 
   return (
     <div style={wrapperStyle} className={`mx-auto ${className}`}>
       <article
+        ref={sheetRef}
         id={id}
         data-rapor-paper={paperSize}
         className="rapor-print-sheet bg-white text-black relative select-text box-border border border-neutral-300 print:border-0 shadow-md print:shadow-none"
         style={{
           width: `${pageWidthMm}mm`,
-          minHeight: `${pageHeightMm}mm`,
-          padding: isF4 ? '12mm 11mm 11mm 11mm' : '9.5mm 10.5mm 9mm 10.5mm',
+          height: `${pageHeightMm}mm`,
+          overflow: 'hidden',
+          padding: isF4 ? '11mm 10.5mm 9.5mm 10.5mm' : '8.5mm 10mm 7.5mm 10mm',
           fontFamily: 'Georgia, "Times New Roman", Times, serif',
           fontSize: fontBase,
-          lineHeight: 1.28,
+          lineHeight: 1.25,
           color: '#000000',
           backgroundColor: '#ffffff',
           transform: scale !== 1 ? `scale(${scale})` : undefined,
           transformOrigin: 'top left',
-          display: 'flex',
-          flexDirection: 'column',
-          justifyContent: 'space-between',
+          WebkitPrintColorAdjust: 'exact',
+          printColorAdjust: 'exact',
         }}
       >
-        {/* LAYER WATERMARK (di belakang seluruh teks dan tabel) */}
+        {/* LAYER WATERMARK BERWARNA LEMBUT (di belakang seluruh teks dan tabel) */}
         {showWatermark && (
           <div
             aria-hidden="true"
@@ -205,21 +274,21 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
             <div
               className="flex flex-col items-center justify-center text-center"
               style={{
-                opacity: Math.max(0.02, Math.min(0.22, watermark.opacity ?? 0.06)),
+                opacity: wmOpacity,
                 transform: `rotate(${wmAngle}deg)`,
                 maxWidth: '88%',
               }}
             >
               {(watermark.type === 'logo' || watermark.type === 'logo_and_text') && wmImgSrc && (
                 <img
-                  src={wmImgSrc}
+                  src={wmColorMode === 'tinted' && tintedWmUrl ? tintedWmUrl : wmImgSrc}
                   alt=""
                   referrerPolicy="no-referrer"
                   style={{
                     width: `${watermark.size || 85}mm`,
                     maxHeight: `${watermark.size || 85}mm`,
                     objectFit: 'contain',
-                    filter: 'grayscale(100%)',
+                    filter: wmColorMode === 'grayscale' ? 'grayscale(100%)' : 'none',
                   }}
                 />
               )}
@@ -228,7 +297,7 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
                 watermark.type === 'logo_and_text') && (
                 <div
                   style={{
-                    color: watermark.color || '#9ca3af',
+                    color: wmColorHex,
                     fontSize: `${Math.max(14, Math.round((watermark.size || 85) * 0.34))}pt`,
                     fontWeight: 700,
                     letterSpacing: '0.08em',
@@ -245,13 +314,25 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
           </div>
         )}
 
-        {/* KONTEN UTAMA RAPOR (z-10 di atas watermark) */}
-        <div className="relative flex-1" style={{ zIndex: 1 }}>
+        {/* WRAPPER AUTO-FIT 1 HALAMAN (konten utama + footer selalu pas dalam 1 lembar kertas) */}
+        <div
+          ref={contentBoxRef}
+          className="relative flex flex-col justify-between"
+          style={{
+            zIndex: 1,
+            minHeight: autoFitScale < 1 ? undefined : '100%',
+            width: autoFitScale < 1 ? `${100 / autoFitScale}%` : '100%',
+            transform: autoFitScale < 1 ? `scale(${autoFitScale})` : undefined,
+            transformOrigin: 'top left',
+          }}
+        >
+        {/* KONTEN UTAMA RAPOR */}
+        <div className="relative flex-1">
           {/* 1. KOP & LOGO SEKOLAH */}
           <header
-            className="relative mb-3"
+            className="relative mb-2.5"
             style={{
-              minHeight: logo.imageUrl && logo.position !== 'center' ? `${Math.max(24, (logo.widthMm || 27) / Math.max(0.4, logo.aspectRatio || 1))}mm` : undefined,
+              minHeight: logo.imageUrl && logo.position !== 'center' ? `${Math.max(22, (logo.widthMm || 27) / Math.max(0.4, logo.aspectRatio || 1))}mm` : undefined,
             }}
           >
             {logo.position === 'center' && logo.imageUrl && (
@@ -368,14 +449,22 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
                   {identity.subLokasi.trim()}
                 </div>
               )}
-              {(identity.nomorTelepon?.trim() || identity.emailSekolah?.trim()) && (
-                <div style={{ fontSize: '7.5pt', color: '#222222', marginTop: '0.8mm' }}>
-                  {[
-                    identity.nomorTelepon?.trim() ? `Telp. ${identity.nomorTelepon.trim()}` : '',
-                    identity.emailSekolah?.trim() ? `Email: ${identity.emailSekolah.trim()}` : '',
-                  ]
-                    .filter(Boolean)
-                    .join('  |  ')}
+              {identity.alamatSekolah?.trim() && (
+                <div
+                  style={{
+                    fontSize: '8.1pt',
+                    color: '#111111',
+                    marginTop: '0.7mm',
+                    lineHeight: 1.25,
+                    fontWeight: 400,
+                  }}
+                >
+                  {identity.alamatSekolah.trim()}
+                </div>
+              )}
+              {identity.emailSekolah?.trim() && (
+                <div style={{ fontSize: '7.4pt', color: '#222222', marginTop: '0.4mm' }}>
+                  Email: {identity.emailSekolah.trim()}
                 </div>
               )}
             </div>
@@ -1159,12 +1248,12 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
 
         {/* 8. FOOTER SLOGAN SEKOLAH */}
         <footer
-          className="relative pt-3 flex items-end justify-between"
+          className="relative pt-2.5 flex items-end justify-between"
           style={{ zIndex: 1 }}
         >
           <div
             style={{
-              fontSize: isF4 ? '14.5pt' : '13.5pt',
+              fontSize: isF4 ? '14pt' : '12.8pt',
               fontStyle: 'italic',
               fontWeight: 700,
               letterSpacing: '0.01em',
@@ -1178,6 +1267,7 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
             {record.studentName} · {record.academicYear} · Semester {record.semester === '2' ? 'Genap' : 'Ganjil'}
           </div>
         </footer>
+        </div>
       </article>
     </div>
   );

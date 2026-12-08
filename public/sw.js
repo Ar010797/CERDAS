@@ -1,8 +1,8 @@
 // Service Worker for CERDAS - Administrasi Sekolah
 // Version 3: Mendukung Caching Aset Kritis Offline (Jadwal, Tugas, Shell SPA), IndexedDB Fallback, & Push Notification
 
-const CACHE_NAME = 'cerdas-static-v3';
-const RUNTIME_CACHE = 'cerdas-runtime-v3';
+const CACHE_NAME = 'cerdas-static-v5';
+const RUNTIME_CACHE = 'cerdas-runtime-v5';
 
 // Aset statis inti yang selalu di-cache saat Service Worker terpasang
 const PRECACHE_ASSETS = [
