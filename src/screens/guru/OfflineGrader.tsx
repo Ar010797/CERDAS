@@ -839,7 +839,11 @@ export default function OfflineGrader() {
   const [isRechecking, setIsRechecking] = useState<boolean>(false);
   const [recheckStatusText, setRecheckStatusText] = useState<string>('');
   const [recheckingNumber, setRecheckingNumber] = useState<number | null>(null);
-  const [gradingError, setGradingError] = useState<{ message: string; needsReload?: boolean } | null>(null);
+  const [gradingError, setGradingError] = useState<{
+    message: string;
+    code?: string;
+    needsReload?: boolean;
+  } | null>(null);
   const [gradingResult, setGradingResult] = useState<GradingResult | null>(null);
   const [resultFilter, setResultFilter] = useState<'all' | 'verify' | 'double' | 'cancelled' | 'wrong' | 'empty'>('all');
   const [manualScoreOverride, setManualScoreOverride] = useState<string>('');
@@ -1540,6 +1544,7 @@ export default function OfflineGrader() {
     const defaultCredentials: RequestCredentials = crossOrigin ? 'omit' : 'include';
 
     let lastErrorMessage = 'Gagal menghubungi layanan koreksi foto. Silakan coba lagi.';
+    let lastErrorCode = '';
     let lastNeedsReload = false;
     let didWarmupSession = false;
     let multipartAccepted = false;
@@ -1807,11 +1812,13 @@ export default function OfflineGrader() {
           ) {
             throw Object.assign(new Error(errText), {
               fatal: true,
+              code: formatted.code,
               needsReload: formatted.needsReload,
               handled: true
             });
           }
           lastErrorMessage = errText;
+          lastErrorCode = formatted.code;
           lastNeedsReload = formatted.needsReload;
           if (
             formatted.code === 'AI_OVERLOADED' ||
@@ -1821,6 +1828,7 @@ export default function OfflineGrader() {
             if (idx >= 1) {
               throw Object.assign(new Error(errText), {
                 fatal: true,
+                code: formatted.code,
                 needsReload: formatted.needsReload,
                 handled: true
               });
@@ -1980,7 +1988,11 @@ export default function OfflineGrader() {
       }
     }
 
-    throw Object.assign(new Error(lastErrorMessage), { needsReload: lastNeedsReload, handled: true });
+    throw Object.assign(new Error(lastErrorMessage), {
+      code: lastErrorCode || undefined,
+      needsReload: lastNeedsReload,
+      handled: true
+    });
   };
 
   const parseScoreOverride = (raw: string): number | null => {
@@ -2511,7 +2523,11 @@ export default function OfflineGrader() {
       } else {
         console.error('Auto-grade error:', message, err);
       }
-      setGradingError({ message, needsReload: Boolean(err?.needsReload) });
+      setGradingError({
+        message,
+        code: typeof err?.code === 'string' ? err.code : undefined,
+        needsReload: Boolean(err?.needsReload)
+      });
       showToast(message, 'error');
     } finally {
       if (runId === activeRunIdRef.current) {
@@ -2519,6 +2535,72 @@ export default function OfflineGrader() {
         setGradingProgress('');
       }
     }
+  };
+
+  // Mode cadangan langsung jika AI server belum aktif: siapkan lembar verifikasi manual di samping foto
+  const handleStartManualPhotoGrading = () => {
+    const sortedKey = [...answerKey].sort((a, b) => a.number - b.number);
+    if (sortedKey.length === 0) {
+      showToast('Isi kunci jawaban terlebih dahulu.', 'error');
+      return;
+    }
+    const items: GradedItem[] = sortedKey.map((k) => ({
+      number: k.number,
+      printedNumber: k.number,
+      numberMismatch: false,
+      type: k.type,
+      correctAnswer: k.correctAnswer,
+      maxPoints: k.points || 1,
+      rawMarksObserved: '',
+      activeMarks: [],
+      cancelledMarks: [],
+      markType: 'manual',
+      initialDetectedAnswer: '',
+      detectedAnswer: '',
+      detectionStatus: 'unclear',
+      manualStatusOverride: '',
+      needsVerification: true,
+      verifiedByTeacher: false,
+      isCorrect: false,
+      earnedPoints: 0,
+      confidence: 'low',
+      confidencePercent: 0,
+      feedback: 'Silakan ketuk pilihan jawaban atau nilai sesuai foto lembar jawaban siswa.'
+    }));
+    const totals = computeGraderSummaryTotals(items, null);
+    setGradingError(null);
+    setPhotoRejection(null);
+    setResultFilter('all');
+    setManualScoreOverride('');
+    setEditingScoreInline(false);
+    setTeacherApprovedFinal(false);
+    setGradeJustSavedForStudent('');
+    setGradingResult({
+      isPhotoAcceptable: true,
+      qualityStatus: 'good',
+      qualityIssues: [],
+      qualityFeedback: 'Mode Koreksi Manual Sambil Lihat Foto aktif.',
+      overallNotes: 'Isi jawaban siswa di bawah sambil melihat foto, lalu tekan Simpan Hasil.',
+      layoutColumns: 1,
+      totalQuestions: totals.totalQuestions,
+      correctCount: totals.correctCount,
+      wrongCount: totals.wrongCount,
+      unansweredCount: totals.unansweredCount,
+      doubleCount: totals.doubleCount,
+      cancelledCount: totals.cancelledCount,
+      verificationRequiredCount: totals.verificationRequiredCount,
+      totalEarnedPoints: totals.totalEarnedPoints,
+      totalMaxPoints: totals.totalMaxPoints,
+      computedScoreScale100: totals.computedScoreScale100,
+      scoreScale100: totals.scoreScale100,
+      usesEqualWeights: totals.usesEqualWeights,
+      manualScoreOverridden: false,
+      items
+    });
+    showToast(
+      'Mode koreksi manual dibuka. Ketuk pilihan A/B/C/D/E sesuai foto, lalu Simpan.',
+      'success'
+    );
   };
 
   const handleTeacherSelectOption = (index: number, option: string) => {
@@ -4465,6 +4547,16 @@ export default function OfflineGrader() {
                             </p>
                           </div>
                           <div className="flex flex-wrap items-center gap-2 pl-6">
+                            {gradingError.code === 'AI_CONFIG' && (
+                              <button
+                                type="button"
+                                onClick={handleStartManualPhotoGrading}
+                                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                                <span>Koreksi Manual Sambil Lihat Foto</span>
+                              </button>
+                            )}
                             {gradingError.needsReload && (
                               <button
                                 type="button"

@@ -6,6 +6,7 @@ import {
   extractFileFromBase64Body,
   MAX_OFFLINE_IMAGE_BYTES,
   normalizeUploadedMimeType,
+  resolveServerGeminiApiKey,
   runOfflinePhotoGrading
 } from "../server/offlineGraderCore.js";
 
@@ -332,7 +333,7 @@ export default async function handler(
     transport,
     contentLength,
     readableEnded: Boolean(req.readableEnded),
-    apiKeyConfigured: Boolean(process.env.GEMINI_API_KEY?.trim())
+    apiKeyConfigured: Boolean(resolveServerGeminiApiKey())
   });
 
   try {

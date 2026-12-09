@@ -23,7 +23,19 @@ export default function handler(req: IncomingMessage, res: ServerResponse) {
     return;
   }
 
-  const apiKeyConfigured = Boolean(String(process.env.GEMINI_API_KEY || "").trim());
+  const apiKeyConfigured = Boolean(
+    [
+      process.env.GEMINI_API_KEY,
+      process.env.GOOGLE_API_KEY,
+      process.env.GOOGLE_GENERATIVE_AI_API_KEY,
+      process.env.GEMINI_KEY,
+      process.env.GOOGLE_GEMINI_API_KEY,
+      process.env.AI_API_KEY
+    ].find((v) => {
+      const t = String(v || "").trim();
+      return Boolean(t && t !== "MY_GEMINI_API_KEY");
+    })
+  );
 
   res.statusCode = 200;
   res.end(

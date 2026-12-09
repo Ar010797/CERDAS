@@ -9,6 +9,7 @@ import mammoth from "mammoth";
 import {
   extractFileFromBase64Body,
   normalizeUploadedMimeType,
+  resolveServerGeminiApiKey,
   runOfflinePhotoGrading
 } from "./server/offlineGraderCore";
 
@@ -50,14 +51,14 @@ async function startServer() {
 
   // Health check endpoint for platform monitoring
   app.get(["/api/health", "/health"], (req, res) => {
-    const apiKeyConfigured = Boolean(String(process.env.GEMINI_API_KEY || "").trim());
+    const apiKeyConfigured = Boolean(resolveServerGeminiApiKey());
     res.setHeader("Cache-Control", "no-store");
     res.json({ status: "ok", graderReady: apiKeyConfigured, apiKeyConfigured });
   });
 
   // Initialize Gemini Client
   const getAi = () => {
-    const key = process.env.GEMINI_API_KEY;
+    const key = resolveServerGeminiApiKey();
     if (!key) throw new Error("GEMINI_API_KEY is missing");
     return new GoogleGenAI({ 
       apiKey: key, 
@@ -2282,7 +2283,7 @@ Jika hari tidak tertera per baris melainkan kolom per hari (tabel matriks), urai
         transport,
         imageBytes: fileBuffer ? fileBuffer.length : 0,
         mimeType,
-        apiKeyConfigured: Boolean(String(process.env.GEMINI_API_KEY || "").trim())
+        apiKeyConfigured: Boolean(resolveServerGeminiApiKey())
       })
     );
 

@@ -11,6 +11,24 @@ export const ALLOWED_OFFLINE_MIME_TYPES = new Set([
 
 export const MAX_OFFLINE_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MB decoded cap
 
+export function resolveServerGeminiApiKey(): string {
+  const candidates = [
+    process.env.GEMINI_API_KEY,
+    process.env.GOOGLE_API_KEY,
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY,
+    process.env.GEMINI_KEY,
+    process.env.GOOGLE_GEMINI_API_KEY,
+    process.env.AI_API_KEY
+  ];
+  for (const val of candidates) {
+    const trimmed = String(val || "").trim();
+    if (trimmed && trimmed !== "MY_GEMINI_API_KEY") {
+      return trimmed;
+    }
+  }
+  return "";
+}
+
 export interface OfflineGraderInput {
   requestId?: string;
   fileBuffer: Buffer | null;
@@ -1174,7 +1192,7 @@ export async function runOfflinePhotoGrading(input: OfflineGraderInput): Promise
       };
     }
 
-    const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
+    const apiKey = resolveServerGeminiApiKey();
     if (!apiKey) {
       logCoreDiag("error", requestId, "config_missing", { envVar: "GEMINI_API_KEY" });
       return {
@@ -1185,7 +1203,7 @@ export async function runOfflinePhotoGrading(input: OfflineGraderInput): Promise
           errorCode: "AI_CONFIG",
           retryable: false,
           error:
-            "Konfigurasi API belum tersedia di server ini (GEMINI_API_KEY belum terpasang di Environment Variables Vercel / Settings > Secrets)."
+            "Layanan pembaca foto AI belum aktif di server hosting ini karena kunci API server (GEMINI_API_KEY) belum terpasang. Gunakan tombol 'Koreksi Manual Sambil Lihat Foto' di bawah untuk mengisi nilai langsung, atau jalankan melalui URL publik Publish / pasang GEMINI_API_KEY di Vercel."
         }
       };
     }
