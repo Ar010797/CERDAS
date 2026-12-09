@@ -12,6 +12,7 @@ export const ALLOWED_OFFLINE_MIME_TYPES = new Set([
 export const MAX_OFFLINE_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MB decoded cap
 
 export interface OfflineGraderInput {
+  requestId?: string;
   fileBuffer: Buffer | null;
   mimeType: string;
   rawAnswerKey: unknown;
@@ -717,17 +718,148 @@ export function parseOfflineGraderJson(rawText: string): any | null {
   return null;
 }
 
-function getErrorCodeAndMsg(error: any): { status: number; msgLower: string } {
-  const rawStatus = Number(error?.status || error?.code || error?.error?.code || 0);
-  const rawMessage = String(error?.message || "");
-  const msgLower = rawMessage.toLowerCase();
+function logCoreDiag(
+  level: "info" | "warn" | "error",
+  requestId: string,
+  stage: string,
+  meta: Record<string, unknown> = {}
+) {
+  const line = JSON.stringify({
+    tag: "OfflineGraderCore",
+    requestId,
+    stage,
+    ts: new Date().toISOString(),
+    ...meta
+  });
+  if (level === "error") console.error(line);
+  else if (level === "warn") console.warn(line);
+  else console.info(line);
+}
 
-  let status = rawStatus;
+/**
+ * Safely inspect a Gemini `GenerateContentResponse` object across SDK/runtime variations.
+ * Never calls `response.text()` as a function; falls back to `candidates[0].content.parts`
+ * while ignoring thought-only parts, and reports `blockReason` / `finishReason` for diagnostics.
+ */
+export function extractGeminiResponseInfo(result: any): {
+  text: string;
+  candidateCount: number;
+  partCount: number;
+  finishReason: string;
+  blockReason: string;
+} {
+  const blockReason = String(
+    result?.promptFeedback?.blockReason ||
+      result?.response?.promptFeedback?.blockReason ||
+      ""
+  ).trim();
+
+  const candidates = Array.isArray(result?.candidates)
+    ? result.candidates
+    : Array.isArray(result?.response?.candidates)
+      ? result.response.candidates
+      : [];
+  const candidateCount = candidates.length;
+  const firstCandidate = candidateCount > 0 ? candidates[0] : null;
+  const finishReason = String(firstCandidate?.finishReason || "").trim();
+  const parts = Array.isArray(firstCandidate?.content?.parts)
+    ? firstCandidate.content.parts
+    : [];
+
+  let directText = "";
+  try {
+    if (typeof result?.text === "string") {
+      directText = result.text.trim();
+    }
+  } catch {
+    // Some SDK versions throw inside `.text` getter when response is blocked/empty
+    directText = "";
+  }
+
+  if (directText) {
+    return {
+      text: directText,
+      candidateCount,
+      partCount: parts.length,
+      finishReason,
+      blockReason
+    };
+  }
+
+  // Fallback: collect non-thought text parts from candidates[0].content.parts
+  const partTexts: string[] = [];
+  for (const part of parts) {
+    if (!part || typeof part !== "object") continue;
+    if (part.thought === true) continue;
+    if (typeof part.text === "string" && part.text.trim()) {
+      partTexts.push(part.text.trim());
+    }
+  }
+
+  return {
+    text: partTexts.join("\n").trim(),
+    candidateCount,
+    partCount: parts.length,
+    finishReason,
+    blockReason
+  };
+}
+
+function getErrorCodeAndMsg(error: any): { status: number; msgLower: string; safeMsg: string } {
+  const nested = error?.error && typeof error.error === "object" ? error.error : null;
+  const rawStatus = Number(
+    error?.status ||
+      error?.statusCode ||
+      error?.code ||
+      nested?.code ||
+      nested?.status ||
+      0
+  );
+
+  let rawMessage = "";
+  if (typeof error === "string") {
+    rawMessage = error;
+  } else if (typeof error?.message === "string" && error.message.trim()) {
+    rawMessage = error.message;
+  } else if (typeof nested?.message === "string" && nested.message.trim()) {
+    rawMessage = nested.message;
+  } else if (typeof error?.error === "string" && error.error.trim()) {
+    rawMessage = error.error;
+  } else if (error && typeof error === "object") {
+    try {
+      rawMessage = JSON.stringify(error).slice(0, 300);
+    } catch {
+      rawMessage = "Unknown error object";
+    }
+  }
+
+  // If SDK stringified `{ "error": { "code": 404, "message": "..." } }`, pull inner details
+  let status = Number.isFinite(rawStatus) ? rawStatus : 0;
+  let safeMsg = rawMessage.trim();
+  if (safeMsg.startsWith("{") && safeMsg.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(safeMsg);
+      const inner = parsed?.error && typeof parsed.error === "object" ? parsed.error : parsed;
+      if (!status && Number(inner?.code)) status = Number(inner.code);
+      if (typeof inner?.message === "string" && inner.message.trim()) {
+        safeMsg = inner.message.trim();
+      }
+    } catch {
+      // keep raw text
+    }
+  }
+
+  const msgLower = `${rawMessage} ${safeMsg}`.toLowerCase();
   if (!status) {
-    const codeMatch = rawMessage.match(/"code"\s*:\s*(\d{3})/);
+    const codeMatch = rawMessage.match(/"code"\s*:\s*(\d{3})/) || rawMessage.match(/\b(400|401|403|404|413|429|500|502|503|504)\b/);
     if (codeMatch) status = Number(codeMatch[1]);
   }
-  return { status, msgLower };
+
+  return {
+    status,
+    msgLower,
+    safeMsg: safeMsg.slice(0, 260) || "Unknown error"
+  };
 }
 
 function isNonRetryableAuthOrInputError(status: number, msgLower: string): boolean {
@@ -762,8 +894,9 @@ async function generateVisionWithResilientRetry(
   promptText: string,
   responseSchema: Record<string, any>,
   hasEssays = false,
-  itemCount = 20
-): Promise<any> {
+  itemCount = 20,
+  requestId = "og_local"
+): Promise<{ response: any; text: string; modelUsed: string; finishReason: string; blockReason: string; candidateCount: number }> {
   // Primary active models first (gemini-4-hydrogen & gemini-3.1-flash-lite), with automatic
   // fallback to healthy Gemini 3.x vision pools when primary pools return 429/503.
   const extraMs = itemCount > 25 ? 7000 : itemCount > 15 ? 3000 : 0;
@@ -819,6 +952,7 @@ async function generateVisionWithResilientRetry(
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
+      const stepStarted = Date.now();
       const result = await Promise.race([
         ai.models.generateContent({
           model: step.model,
@@ -847,16 +981,49 @@ async function generateVisionWithResilientRetry(
         if (timer) clearTimeout(timer);
       });
 
-      const text = String(result?.text || "").trim();
-      if (text) {
+      const info = extractGeminiResponseInfo(result);
+      logCoreDiag(info.text ? "info" : "warn", requestId, "gemini_response", {
+        label,
+        model: step.model,
+        durationMs: Date.now() - stepStarted,
+        candidateCount: info.candidateCount,
+        partCount: info.partCount,
+        finishReason: info.finishReason || null,
+        blockReason: info.blockReason || null,
+        textLength: info.text.length
+      });
+
+      if (info.text) {
         modelCooldownUntil.delete(step.model);
-        return result;
+        return {
+          response: result,
+          text: info.text,
+          modelUsed: step.model,
+          finishReason: info.finishReason,
+          blockReason: info.blockReason,
+          candidateCount: info.candidateCount
+        };
       }
-      lastError = new Error(`Empty response from ${step.model}`);
+
+      if (
+        info.blockReason ||
+        info.finishReason === "SAFETY" ||
+        info.finishReason === "PROHIBITED_CONTENT" ||
+        info.finishReason === "BLOCKLIST"
+      ) {
+        lastError = Object.assign(
+          new Error(`AI response blocked (${info.blockReason || info.finishReason})`),
+          { code: "AI_BLOCKED" }
+        );
+      } else {
+        lastError = new Error(
+          `Empty response from ${step.model} (candidates=${info.candidateCount}, finish=${info.finishReason || "none"})`
+        );
+      }
       return null;
     } catch (err: any) {
       lastError = err;
-      const { status, msgLower } = getErrorCodeAndMsg(err);
+      const { status, msgLower, safeMsg } = getErrorCodeAndMsg(err);
       if (status === 429 || msgLower.includes("resource_exhausted") || msgLower.includes("quota")) {
         quotaBlockedThisCall.add(step.model);
         modelCooldownUntil.set(step.model, Date.now() + 180_000);
@@ -873,11 +1040,12 @@ async function generateVisionWithResilientRetry(
         modelCooldownUntil.set(step.model, Date.now() + 600_000);
       }
 
-      console.warn(
-        `[OfflineGrader AI ${label}] ${step.model} failed (${status || "err"}): ${String(
-          err?.message || err
-        ).slice(0, 160)}`
-      );
+      logCoreDiag("warn", requestId, "gemini_attempt_failed", {
+        label,
+        model: step.model,
+        httpStatus: status || null,
+        reason: safeMsg.slice(0, 180)
+      });
       if (isNonRetryableAuthOrInputError(status, msgLower)) {
         throw err;
       }
@@ -916,35 +1084,54 @@ async function generateVisionWithResilientRetry(
 }
 
 export async function runOfflinePhotoGrading(input: OfflineGraderInput): Promise<OfflineGraderResponse> {
+  const requestId =
+    String(input.requestId || "").trim() ||
+    `og_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+
   try {
     const fileBuffer = input.fileBuffer;
     const mimeType = normalizeUploadedMimeType(input.mimeType);
 
     if (!fileBuffer || fileBuffer.length === 0) {
+      logCoreDiag("warn", requestId, "validate_failed", { reason: "empty_file_buffer", mimeType });
       return {
-        httpStatus: 400,
+        httpStatus: 200,
         payload: {
           success: false,
-          error: "Foto lembar jawaban siswa wajib diunggah terlebih dahulu."
+          requestId,
+          errorCode: "EMPTY_PHOTO",
+          retryable: false,
+          error: "Foto gagal dikirim (berkas kosong). Silakan pilih ulang foto lembar jawaban lalu coba lagi."
         }
       };
     }
 
     if (fileBuffer.length > MAX_OFFLINE_IMAGE_BYTES) {
+      logCoreDiag("warn", requestId, "validate_failed", {
+        reason: "file_too_large",
+        imageBytes: fileBuffer.length
+      });
       return {
-        httpStatus: 413,
+        httpStatus: 200,
         payload: {
           success: false,
-          error: "Ukuran berkas foto melebihi batas 20 MB. Silakan gunakan foto dengan ukuran lebih kecil."
+          requestId,
+          errorCode: "PAYLOAD_TOO_LARGE",
+          retryable: false,
+          error: "Ukuran foto terlalu besar (maksimal 20 MB). Silakan gunakan foto dengan ukuran lebih kecil."
         }
       };
     }
 
     if (!ALLOWED_OFFLINE_MIME_TYPES.has(mimeType)) {
+      logCoreDiag("warn", requestId, "validate_failed", { reason: "unsupported_mime", mimeType });
       return {
-        httpStatus: 400,
+        httpStatus: 200,
         payload: {
           success: false,
+          requestId,
+          errorCode: "BAD_IMAGE",
+          retryable: false,
           error: "Format berkas tidak didukung. Gunakan foto JPG, PNG, WebP, HEIC, atau PDF."
         }
       };
@@ -960,10 +1147,14 @@ export async function runOfflinePhotoGrading(input: OfflineGraderInput): Promise
     }
 
     if (!Array.isArray(rawAnswerKey) || rawAnswerKey.length === 0) {
+      logCoreDiag("warn", requestId, "validate_failed", { reason: "empty_answer_key" });
       return {
-        httpStatus: 400,
+        httpStatus: 200,
         payload: {
           success: false,
+          requestId,
+          errorCode: "EMPTY_KEY",
+          retryable: false,
           error: "Kunci jawaban guru belum diisi. Silakan masukkan kunci jawaban terlebih dahulu."
         }
       };
@@ -971,25 +1162,39 @@ export async function runOfflinePhotoGrading(input: OfflineGraderInput): Promise
 
     if (rawAnswerKey.length > 100) {
       return {
-        httpStatus: 400,
+        httpStatus: 200,
         payload: {
           success: false,
-          error: "Jumlah soal maksimal adalah 100 butir per lembar penilaian."
+          requestId,
+          errorCode: "TOO_MANY_QUESTIONS",
+          retryable: false,
+          error: "Jumlah soal maksimal adalah 100 butir per batch permintaan."
         }
       };
     }
 
-    const apiKey = process.env.GEMINI_API_KEY;
+    const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
     if (!apiKey) {
+      logCoreDiag("error", requestId, "config_missing", { envVar: "GEMINI_API_KEY" });
       return {
-        httpStatus: 500,
+        httpStatus: 200,
         payload: {
           success: false,
+          requestId,
+          errorCode: "AI_CONFIG",
+          retryable: false,
           error:
-            "Layanan koreksi AI belum aktif pada server ini (GEMINI_API_KEY belum terpasang di Settings > Secrets / Environment Variables)."
+            "Konfigurasi API belum tersedia di server ini (GEMINI_API_KEY belum terpasang di Environment Variables Vercel / Settings > Secrets)."
         }
       };
     }
+
+    logCoreDiag("info", requestId, "validate_ok", {
+      imageBytes: fileBuffer.length,
+      mimeType,
+      questionCount: rawAnswerKey.length,
+      recheckMode: Boolean(input.recheckMode === true || String(input.recheckMode || "").toLowerCase() === "true")
+    });
 
     const ai = new GoogleGenAI({
       apiKey,
@@ -1212,26 +1417,33 @@ Sistem WAJIB mengenali tanda silang (X) sebagai penanda utama (bukan mengandalka
     };
 
     const base64Data = fileBuffer.toString("base64");
-    const response = await generateVisionWithResilientRetry(
+    const aiOutcome = await generateVisionWithResilientRetry(
       ai,
       base64Data,
       mimeType,
       promptText,
       responseSchema,
       essayKeys.length > 0,
-      normalizedKey.length
+      normalizedKey.length,
+      requestId
     );
 
-    const parsed = parseOfflineGraderJson(response?.text || "");
+    const parsed = parseOfflineGraderJson(aiOutcome.text);
     if (!parsed) {
+      logCoreDiag("warn", requestId, "parse_json_failed", {
+        modelUsed: aiOutcome.modelUsed,
+        finishReason: aiOutcome.finishReason || null,
+        textLength: aiOutcome.text.length
+      });
       return {
         httpStatus: 200,
         payload: {
           success: false,
+          requestId,
           errorCode: "PARSE_FAILED",
           retryable: true,
           error:
-            "Sistem belum dapat membaca respons pemeriksaan foto secara lengkap. Silakan coba lagi atau unggah ulang foto yang lebih jelas."
+            "Respons AI tidak dapat dibaca secara lengkap. Silakan coba koreksi ulang atau unggah ulang foto yang lebih jelas."
         }
       };
     }
@@ -1556,10 +1768,20 @@ Sistem WAJIB mengenali tanda silang (X) sebagai penanda utama (bukan mengandalka
             : 0;
     const scoreScale100 = roundScoreMax2(Math.min(100, Math.max(0, rawScore100)));
 
+    logCoreDiag("info", requestId, "grading_done", {
+      modelUsed: aiOutcome.modelUsed,
+      totalQuestions: gradedItems.length,
+      correctCount,
+      verificationRequiredCount,
+      scoreScale100
+    });
+
     return {
       httpStatus: 200,
       payload: {
         success: true,
+        requestId,
+        modelUsed: aiOutcome.modelUsed,
         photoRejected: false,
         recheckMode,
         result: {
@@ -1585,20 +1807,25 @@ Sistem WAJIB mengenali tanda silang (X) sebagai penanda utama (bukan mengandalka
       }
     };
   } catch (error: any) {
-    console.error("[Grade Offline Photo Error]:", error?.message || error);
-    const { status: errStatus, msgLower: errMsgLower } = getErrorCodeAndMsg(error);
+    const { status: errStatus, msgLower: errMsgLower, safeMsg } = getErrorCodeAndMsg(error);
 
     let upstreamStatus = 500;
     let errorCode = "INTERNAL_ERROR";
     let retryable = true;
-    let userMessage = "Gagal memproses koreksi foto lembar jawaban. Silakan coba lagi.";
+    let userMessage = "Koneksi AI gagal saat memproses koreksi foto. Silakan coba lagi.";
 
-    if (errMsgLower.includes("gemini_api_key is missing")) {
+    if (error?.code === "AI_BLOCKED" || errMsgLower.includes("response blocked")) {
+      upstreamStatus = 200;
+      errorCode = "AI_BLOCKED";
+      retryable = true;
+      userMessage =
+        "Respons AI diblokir sementara oleh filter keamanan. Pastikan foto hanya menampilkan lembar jawaban yang jelas lalu coba ulang.";
+    } else if (errMsgLower.includes("gemini_api_key is missing")) {
       upstreamStatus = 500;
       errorCode = "AI_CONFIG";
       retryable = false;
       userMessage =
-        "Layanan koreksi AI belum aktif (GEMINI_API_KEY belum terpasang di Settings > Secrets).";
+        "Konfigurasi API belum tersedia (GEMINI_API_KEY belum terpasang di Environment Variables Vercel / Settings > Secrets).";
     } else if (
       errStatus === 403 ||
       errMsgLower.includes("permission_denied") ||
@@ -1609,7 +1836,13 @@ Sistem WAJIB mengenali tanda silang (X) sebagai penanda utama (bukan mengandalka
       errorCode = "AI_AUTH";
       retryable = false;
       userMessage =
-        "Akses API koreksi AI ditolak atau API key tidak valid. Periksa pengaturan key di Settings > Secrets.";
+        "Akses API koreksi AI ditolak atau API key tidak valid. Periksa GEMINI_API_KEY pada pengaturan hosting.";
+    } else if (errStatus === 404 || errMsgLower.includes("not found for api version")) {
+      upstreamStatus = 404;
+      errorCode = "AI_MODEL_NOT_FOUND";
+      retryable = false;
+      userMessage =
+        "Model AI tidak tersedia pada konfigurasi API hosting ini. Pastikan versi aplikasi terbaru sudah di-deploy.";
     } else if (
       errStatus === 429 ||
       errMsgLower.includes("resource_exhausted") ||
@@ -1630,13 +1863,22 @@ Sistem WAJIB mengenali tanda silang (X) sebagai penanda utama (bukan mengandalka
       errorCode = "AI_OVERLOADED";
       retryable = true;
       userMessage =
-        "Server AI sedang mengalami lonjakan trafik sementara. Tunggu beberapa detik lalu ketuk Coba Koreksi Ulang.";
+        "Koneksi AI gagal sementara karena server sedang padat. Tunggu beberapa detik lalu ketuk Coba Koreksi Ulang.";
     } else if (errMsgLower.includes("timeout") || errMsgLower.includes("deadline")) {
       upstreamStatus = 504;
       errorCode = "AI_TIMEOUT";
       retryable = true;
       userMessage =
         "Waktu analisis foto habis karena server AI sedang sibuk. Silakan ketuk Coba Koreksi Ulang.";
+    } else if (
+      errStatus === 413 ||
+      errMsgLower.includes("payload size exceeds")
+    ) {
+      upstreamStatus = 413;
+      errorCode = "PAYLOAD_TOO_LARGE";
+      retryable = false;
+      userMessage =
+        "Ukuran foto terlalu besar untuk diproses AI. Gunakan foto dengan resolusi standar.";
     } else if (
       errStatus === 400 &&
       (errMsgLower.includes("image") || errMsgLower.includes("mime"))
@@ -1648,14 +1890,20 @@ Sistem WAJIB mengenali tanda silang (X) sebagai penanda utama (bukan mengandalka
         "Foto tidak dapat dibaca oleh sistem. Silakan ambil ulang foto dalam format JPG/PNG yang jelas.";
     }
 
-    // Use HTTP 200 for upstream AI transient/5xx errors so reverse proxies (nginx/Cloud Run/mobile)
-    // NEVER intercept 502/503/504 and replace this JSON payload with an HTML warmup/error page.
-    const httpStatus = upstreamStatus === 400 || upstreamStatus === 403 ? upstreamStatus : 200;
+    logCoreDiag("error", requestId, "fatal_error", {
+      errorCode,
+      upstreamStatus,
+      retryable,
+      reason: safeMsg
+    });
 
+    // Always return HTTP 200 JSON for API-level errors so reverse proxies / Vercel / WebViews
+    // NEVER replace our clean Indonesian error payload with an HTML page or `{ error: { code, message } }` object.
     return {
-      httpStatus,
+      httpStatus: 200,
       payload: {
         success: false,
+        requestId,
         error: userMessage,
         errorCode,
         retryable,

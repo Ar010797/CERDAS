@@ -35,7 +35,9 @@ import {
   upsertSubjectGradeNoDuplicate,
   buildRevisionDiff,
   formatGraderScoreId,
-  roundScoreMax2
+  roundScoreMax2,
+  extractReadableErrorMessage,
+  formatHostingErrorPayload
 } from '../../lib/offlineGraderUtils';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -423,7 +425,7 @@ function postJsonViaXhr(
   jsonBody: string,
   withCredentials: boolean,
   timeoutMs: number
-): Promise<{ status: number; ok: boolean; contentType: string; text: string; redirected: boolean; url: string }> {
+): Promise<{ status: number; statusText: string; ok: boolean; contentType: string; text: string; redirected: boolean; url: string }> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url, true);
@@ -435,6 +437,7 @@ function postJsonViaXhr(
       const respUrl = xhr.responseURL || url;
       resolve({
         status: xhr.status || 0,
+        statusText: String(xhr.statusText || ''),
         ok: xhr.status >= 200 && xhr.status < 300,
         contentType: String(xhr.getResponseHeader('content-type') || '').toLowerCase(),
         text: typeof xhr.responseText === 'string' ? xhr.responseText : '',
@@ -881,8 +884,9 @@ export default function OfflineGrader() {
     revisionHistory: RevisionLogEntry[];
   } | null>(null);
 
-  const showToast = (message: string, type: 'success' | 'error' = 'success') => {
-    setToast({ message, type });
+  const showToast = (message: unknown, type: 'success' | 'error' = 'success') => {
+    const safeMsg = extractReadableErrorMessage(message, 'Terjadi kesalahan. Silakan coba lagi.');
+    setToast({ message: safeMsg, type });
     setTimeout(() => setToast(null), 5000);
   };
 
@@ -1559,7 +1563,12 @@ export default function OfflineGrader() {
 
       try {
         const compactVariant = attempt.compact ? await params.getCompactVariant() : null;
+        // Batas body default Vercel Serverless Functions adalah 4,5 MB
+        const MAX_VERCEL_JSON_BYTES = 3_900_000;
+        const HARD_VERCEL_JSON_BYTES = 4_300_000;
+        const HARD_VERCEL_MULTIPART_BYTES = 4_200_000;
         let status = 0;
+        let statusText = '';
         let ok = false;
         let contentType = '';
         let rawText = '';
@@ -1567,9 +1576,24 @@ export default function OfflineGrader() {
         let finalUrl = '';
 
         if (useMultipart || (inWebView && attempt.mode === 'multipart')) {
+          let targetBlob = compactVariant?.blob || params.uploadBlob;
+          if (targetBlob.size > HARD_VERCEL_MULTIPART_BYTES) {
+            const autoCompact = compactVariant || (await params.getCompactVariant());
+            if (autoCompact?.blob && autoCompact.blob.size <= HARD_VERCEL_MULTIPART_BYTES) {
+              targetBlob = autoCompact.blob;
+            } else {
+              const sizeMb = (targetBlob.size / (1024 * 1024)).toFixed(1);
+              throw Object.assign(
+                new Error(
+                  `Ukuran foto/berkas terlalu besar (${sizeMb} MB, batas server hosting 4 MB). Ambil ulang foto dengan resolusi standar lalu coba lagi.`
+                ),
+                { fatal: true, handled: true }
+              );
+            }
+          }
+
           const buildForm = () => {
             const formData = new FormData();
-            const targetBlob = compactVariant?.blob || params.uploadBlob;
             formData.append('file', targetBlob, params.fileName);
             formData.append('answerKey', JSON.stringify(params.batchItems));
             formData.append('subject', effectiveSubject);
@@ -1615,35 +1639,59 @@ export default function OfflineGrader() {
           }
 
           status = res.status;
+          statusText = String(res.statusText || '');
           ok = res.ok;
           contentType = String(res.headers.get('content-type') || '').toLowerCase();
           rawText = await res.text();
           redirected = res.redirected;
           finalUrl = String(res.url || '').toLowerCase();
         } else {
-          const dataUrlToSend =
+          let dataUrlToSend =
             compactVariant?.dataUrl ||
             params.base64DataUrl ||
             (await blobToDataUrl(params.uploadBlob));
+          let mimeToSend = compactVariant?.dataUrl ? 'image/jpeg' : params.mimeType;
 
-          const jsonPayload = JSON.stringify({
-            imageBase64: dataUrlToSend,
-            mimeType: params.mimeType,
-            answerKey: params.batchItems,
-            subject: effectiveSubject,
-            assessmentCategory,
-            assessmentDate,
-            title: examTitle.trim(),
-            skipQualityCheck: params.skipQualityCheck,
-            sheetFirstNumber: params.sheetFirstNumber,
-            sheetLastNumber: params.sheetLastNumber,
-            ...(params.recheckMode
-              ? {
-                  recheckMode: true,
-                  previousReadings: params.previousReadings || []
-                }
-              : {})
-          });
+          const buildJsonBody = (imgStr: string, imgMime: string) =>
+            JSON.stringify({
+              imageBase64: imgStr,
+              mimeType: imgMime,
+              answerKey: params.batchItems,
+              subject: effectiveSubject,
+              assessmentCategory,
+              assessmentDate,
+              title: examTitle.trim(),
+              skipQualityCheck: params.skipQualityCheck,
+              sheetFirstNumber: params.sheetFirstNumber,
+              sheetLastNumber: params.sheetLastNumber,
+              ...(params.recheckMode
+                ? {
+                    recheckMode: true,
+                    previousReadings: params.previousReadings || []
+                  }
+                : {})
+            });
+
+          let jsonPayload = buildJsonBody(dataUrlToSend, mimeToSend);
+          let payloadBytes = new Blob([jsonPayload]).size;
+          if (payloadBytes > MAX_VERCEL_JSON_BYTES) {
+            const autoCompact = compactVariant || (await params.getCompactVariant());
+            if (autoCompact?.dataUrl) {
+              dataUrlToSend = autoCompact.dataUrl;
+              mimeToSend = 'image/jpeg';
+              jsonPayload = buildJsonBody(dataUrlToSend, mimeToSend);
+              payloadBytes = new Blob([jsonPayload]).size;
+            }
+          }
+          if (payloadBytes > HARD_VERCEL_JSON_BYTES) {
+            const sizeMb = (payloadBytes / (1024 * 1024)).toFixed(1);
+            throw Object.assign(
+              new Error(
+                `Ukuran data foto terlalu besar (${sizeMb} MB, melebihi batas request hosting 4,5 MB). Gunakan foto JPG/PNG resolusi standar atau perkecil file PDF lalu coba lagi.`
+              ),
+              { fatal: true, handled: true }
+            );
+          }
 
           try {
             let res: Response;
@@ -1675,6 +1723,7 @@ export default function OfflineGrader() {
               });
             }
             status = res.status;
+            statusText = String(res.statusText || '');
             ok = res.ok;
             contentType = String(res.headers.get('content-type') || '').toLowerCase();
             rawText = await res.text();
@@ -1690,6 +1739,7 @@ export default function OfflineGrader() {
               timeoutMs
             );
             status = xhrRes.status;
+            statusText = xhrRes.statusText;
             ok = xhrRes.ok;
             contentType = xhrRes.contentType;
             rawText = xhrRes.text;
@@ -1698,7 +1748,7 @@ export default function OfflineGrader() {
           }
         }
 
-        const res = { status, ok, redirected, url: finalUrl };
+        const res = { status, statusText, ok, redirected, url: finalUrl };
         // Strip UTF-8 BOM if present before JSON detection
         const trimmed = rawText.replace(/^\uFEFF/, '').trim();
         const lowerTrimmed = trimmed.toLowerCase();
@@ -1746,24 +1796,34 @@ export default function OfflineGrader() {
           if (res.ok && data.success) {
             return data;
           }
-          const errText = data.error || `Gagal memproses koreksi foto (kode ${res.status}).`;
+          // Selalu baca error terstruktur secara aman (mencegah [object Object] saat Vercel/proxy mengembalikan { error: { code, message } })
+          const formatted = formatHostingErrorPayload(data, res.status, statusText, trimmed);
+          const errText = formatted.message;
           if (
-            data.retryable === false ||
+            !formatted.retryable ||
             res.status === 400 ||
             res.status === 403 ||
             res.status === 404
           ) {
-            throw Object.assign(new Error(errText), { fatal: true, handled: true });
+            throw Object.assign(new Error(errText), {
+              fatal: true,
+              needsReload: formatted.needsReload,
+              handled: true
+            });
           }
           lastErrorMessage = errText;
-          lastNeedsReload = false;
+          lastNeedsReload = formatted.needsReload;
           if (
-            data.errorCode === 'AI_OVERLOADED' ||
-            data.errorCode === 'AI_QUOTA' ||
-            data.errorCode === 'AI_TIMEOUT'
+            formatted.code === 'AI_OVERLOADED' ||
+            formatted.code === 'AI_QUOTA' ||
+            formatted.code === 'AI_TIMEOUT'
           ) {
             if (idx >= 1) {
-              throw Object.assign(new Error(errText), { fatal: true, handled: true });
+              throw Object.assign(new Error(errText), {
+                fatal: true,
+                needsReload: formatted.needsReload,
+                handled: true
+              });
             }
             retryDelayOverrideMs = 1500;
           }
@@ -1880,8 +1940,14 @@ export default function OfflineGrader() {
             lastErrorMessage = `Koneksi ke server koreksi terputus tanpa respons (HTTP ${res.status || 'kosong'}). Periksa koneksi internet lalu coba ulang.`;
             lastNeedsReload = false;
           } else {
-            lastErrorMessage = `Respons server tidak valid (HTTP ${res.status}). Silakan coba koreksi ulang atau muat ulang halaman.`;
-            lastNeedsReload = true;
+            const plainSnippet = !isHtmlPayload
+              ? extractReadableErrorMessage(trimmed.slice(0, 180), '')
+              : '';
+            const statusDesc = `${res.status}${statusText ? ` ${statusText}` : ''}`;
+            lastErrorMessage = plainSnippet
+              ? `Respons server tidak valid (HTTP ${statusDesc}): ${plainSnippet}`
+              : `Respons server tidak valid (HTTP ${statusDesc}). Silakan coba koreksi ulang atau muat ulang halaman.`;
+            lastNeedsReload = isHtmlPayload;
           }
         }
 
@@ -1899,7 +1965,10 @@ export default function OfflineGrader() {
             'Waktu tunggu analisis foto habis. Silakan coba ulang dengan foto yang jelas dan koneksi stabil.';
           lastNeedsReload = false;
         } else {
-          lastErrorMessage = err?.message || 'Koneksi ke server terganggu saat mengirim foto.';
+          lastErrorMessage = extractReadableErrorMessage(
+            err,
+            'Foto gagal dikirim karena koneksi ke server terganggu.'
+          );
         }
       } finally {
         clearTimeout(timer);
@@ -2127,10 +2196,14 @@ export default function OfflineGrader() {
         );
       }
     } catch (err: any) {
+      const safeErr = extractReadableErrorMessage(
+        err,
+        'Gagal menjalankan cek ulang nomor meragukan.'
+      );
       if (!options?.isBackground) {
-        showToast(err?.message || 'Gagal menjalankan cek ulang nomor meragukan.', 'error');
+        showToast(safeErr, 'error');
       } else {
-        console.warn('[OfflineGrader] Background recheck skipped:', err?.message || err);
+        console.warn('[OfflineGrader] Background recheck skipped:', safeErr);
       }
     } finally {
       if (expectedRunId === activeRunIdRef.current) {
@@ -2429,12 +2502,15 @@ export default function OfflineGrader() {
         );
       }
     } catch (err: any) {
+      const message = extractReadableErrorMessage(
+        err,
+        'Gagal melakukan koreksi otomatis. Silakan coba lagi.'
+      );
       if (err?.handled) {
-        console.warn('[OfflineGrader] Koreksi tertunda:', err?.message || err);
+        console.warn('[OfflineGrader] Koreksi tertunda:', message);
       } else {
-        console.error('Auto-grade error:', err);
+        console.error('Auto-grade error:', message, err);
       }
-      const message = err?.message || 'Gagal melakukan koreksi otomatis.';
       setGradingError({ message, needsReload: Boolean(err?.needsReload) });
       showToast(message, 'error');
     } finally {
@@ -3188,6 +3264,7 @@ export default function OfflineGrader() {
         {
           historyId: historyDocId,
           slotKey,
+          semester: selectedSemester,
           subject: effectiveSubject,
           category: assessmentCategory,
           title: cleanTitle,
@@ -3253,7 +3330,11 @@ export default function OfflineGrader() {
       );
     } catch (err: any) {
       console.error('Save grade error:', err);
-      showToast('Gagal menyimpan nilai ke database: ' + (err?.message || 'Error'), 'error');
+      showToast(
+        'Hasil koreksi gagal disimpan: ' +
+          extractReadableErrorMessage(err, 'Silakan coba lagi.'),
+        'error'
+      );
     } finally {
       setSavingGrade(false);
     }
@@ -4376,7 +4457,12 @@ export default function OfflineGrader() {
                         <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 text-xs text-rose-900 dark:text-rose-200 space-y-2.5">
                           <div className="flex items-start gap-2">
                             <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
-                            <p className="leading-relaxed font-medium">{gradingError.message}</p>
+                            <p className="leading-relaxed font-medium">
+                              {extractReadableErrorMessage(
+                                gradingError.message,
+                                'Gagal memproses koreksi foto. Silakan coba lagi.'
+                              )}
+                            </p>
                           </div>
                           <div className="flex flex-wrap items-center gap-2 pl-6">
                             {gradingError.needsReload && (

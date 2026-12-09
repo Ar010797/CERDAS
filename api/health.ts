@@ -23,6 +23,15 @@ export default function handler(req: IncomingMessage, res: ServerResponse) {
     return;
   }
 
+  const apiKeyConfigured = Boolean(String(process.env.GEMINI_API_KEY || "").trim());
+
   res.statusCode = 200;
-  res.end(JSON.stringify({ status: "ok", graderReady: true }));
+  res.end(
+    JSON.stringify({
+      status: "ok",
+      graderReady: apiKeyConfigured,
+      apiKeyConfigured,
+      runtime: "vercel-serverless"
+    })
+  );
 }

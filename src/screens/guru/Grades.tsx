@@ -8,6 +8,7 @@ import {
   Edit2,
   X,
   Plus,
+  Minus,
   Trash2,
   Filter,
   Settings,
@@ -20,6 +21,9 @@ import {
   Users,
   CheckCircle2,
   AlertCircle,
+  ClipboardList,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -27,16 +31,19 @@ import { useAuth } from '../../contexts/AuthContext';
 import { logActivity } from '../../lib/activity';
 import {
   GradeSemester,
+  OnlineAssessmentMetaEntry,
   extractSemesterGrades,
   buildSemesterGradeWriteFields,
   resolveActiveSchoolSemester,
   syncAllClassAssignmentGrades,
 } from '../../lib/gradeSync';
 import {
+  areSubjectNamesEquivalent,
   computeStudentSubjectFinalScore,
   syncSubjectAddedToAll,
   syncSubjectRemovedFromClass,
 } from '../../lib/raporService';
+import { OfflineAssessmentMetaEntry } from '../../lib/offlineGraderUtils';
 import { formatScoreId } from '../../lib/raporTypes';
 import RaporPreviewModal, { RaporStudentInfo } from '../../components/RaporPreviewModal';
 import {
@@ -97,6 +104,72 @@ function sanitizeScoreInput(val: string): string {
   return normalized;
 }
 
+type AssessmentSourceTag = 'Online' | 'Foto' | 'Manual';
+
+interface SavedSlotMetaInfo {
+  title: string;
+  source: AssessmentSourceTag;
+  date: string;
+  filledCount: number;
+  avgScore: number | null;
+}
+
+interface PendingColumnDelete {
+  field: 'tugas' | 'ulanganHarian' | 'pts' | 'pas';
+  colIdx?: number;
+  label: string;
+  title?: string;
+  filledCount: number;
+}
+
+function resolveSubjectKeyInMap<T>(
+  map: Record<string, T> | undefined,
+  targetSubj: string
+): string | null {
+  if (!map || !targetSubj) return null;
+  if (Object.prototype.hasOwnProperty.call(map, targetSubj)) return targetSubj;
+  const exactLower = targetSubj.trim().toLowerCase();
+  for (const key of Object.keys(map)) {
+    if (key.trim().toLowerCase() === exactLower) return key;
+  }
+  for (const key of Object.keys(map)) {
+    if (areSubjectNamesEquivalent(key, targetSubj)) return key;
+  }
+  return null;
+}
+
+function inferOfflineMetaSemester(entry: OfflineAssessmentMetaEntry): GradeSemester {
+  if (entry.semester === '2') return '2';
+  if (entry.semester === '1') return '1';
+  if (typeof entry.slotKey === 'string' && entry.slotKey.toLowerCase().startsWith('s2__')) {
+    return '2';
+  }
+  return '1';
+}
+
+function formatShortDateId(raw?: string): string {
+  if (!raw) return '';
+  const str = String(raw).trim();
+  if (!str) return '';
+  const m = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return `${m[3]}/${m[2]}/${m[1].slice(2)}`;
+  const d = new Date(str);
+  if (!Number.isNaN(d.getTime())) {
+    return d.toLocaleDateString('id-ID', { day: '2-digit', month: '2-digit', year: '2-digit' });
+  }
+  return '';
+}
+
+function getSourceBadgeClasses(source: AssessmentSourceTag): string {
+  if (source === 'Online') {
+    return 'bg-sky-100 dark:bg-sky-950/70 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800';
+  }
+  if (source === 'Foto') {
+    return 'bg-violet-100 dark:bg-violet-950/70 text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-800';
+  }
+  return 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700';
+}
+
 export default function GradesGuru() {
   const { userData } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -146,6 +219,9 @@ export default function GradesGuru() {
   const [extraTugasCols, setExtraTugasCols] = useState<number>(0);
   const [extraUhCols, setExtraUhCols] = useState<number>(0);
   const [savingGrid, setSavingGrid] = useState(false);
+  const [confirmDeleteCol, setConfirmDeleteCol] = useState<PendingColumnDelete | null>(null);
+  const [deletingCol, setDeletingCol] = useState(false);
+  const [showSavedBar, setShowSavedBar] = useState(true);
 
   // Modal Edit All Subjects for 1 Student
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -214,6 +290,7 @@ export default function GradesGuru() {
     setDirtyStudentIds(new Set());
     setExtraTugasCols(0);
     setExtraUhCols(0);
+    setConfirmDeleteCol(null);
     try {
       sessionStorage.setItem(SEMESTER_STORAGE_KEY, nextSem);
     } catch {
@@ -313,6 +390,7 @@ export default function GradesGuru() {
       setDirtyStudentIds(new Set());
       setExtraTugasCols(0);
       setExtraUhCols(0);
+      setConfirmDeleteCol(null);
     }
   }, [subjects, selectedSubject]);
 
@@ -330,6 +408,15 @@ export default function GradesGuru() {
     return out;
   }, [rawGradeDocs, activeSemester]);
 
+  const getResolvedStudentSubject = (
+    studentId: string,
+    targetSubj: string
+  ): GradeSubject | undefined => {
+    const map = grades[studentId];
+    const key = resolveSubjectKeyInMap(map, targetSubj);
+    return key ? map[key] : undefined;
+  };
+
   // Sync per-mapel spreadsheet draft when DB/semester/subject changes (preserve dirty rows!)
   useEffect(() => {
     if (!selectedSubject) {
@@ -342,7 +429,9 @@ export default function GradesGuru() {
         if (dirtyStudentIds.has(st.id) && prev[st.id]) {
           next[st.id] = prev[st.id];
         } else {
-          const g = grades[st.id]?.[selectedSubject];
+          const map = grades[st.id];
+          const resolvedKey = resolveSubjectKeyInMap(map, selectedSubject);
+          const g = resolvedKey ? map[resolvedKey] : undefined;
           next[st.id] = g
             ? {
                 tugas: [...g.tugas],
@@ -375,6 +464,243 @@ export default function GradesGuru() {
     }
     return Math.min(10, Math.max(max, 1 + extraUhCols));
   }, [students, gridDraft, extraUhCols]);
+
+  // Metadata kolom tersimpan (judul tugas, sumber Online/Foto/Manual, tanggal, jumlah terisi, rata-rata)
+  const subjectColumnMeta = useMemo(() => {
+    const tugasMeta: Record<number, { title: string; source: AssessmentSourceTag; date: string }> = {};
+    const uhMeta: Record<number, { title: string; source: AssessmentSourceTag; date: string }> = {};
+    let ptsMeta: { title: string; source: AssessmentSourceTag; date: string } | null = null;
+    let pasMeta: { title: string; source: AssessmentSourceTag; date: string } | null = null;
+
+    if (selectedSubject) {
+      for (const st of students) {
+        const rawDoc = rawGradeDocs[st.id];
+        if (!rawDoc) continue;
+
+        // 1. Metadata Tugas / Kuis Online (object map)
+        const onlineMap = rawDoc.onlineAssessmentsMeta;
+        if (onlineMap && typeof onlineMap === 'object' && !Array.isArray(onlineMap)) {
+          for (const entry of Object.values(onlineMap) as OnlineAssessmentMetaEntry[]) {
+            if (!entry || typeof entry !== 'object') continue;
+            if ((entry.semester || '1') !== activeSemester) continue;
+            if (!areSubjectNamesEquivalent(entry.subject || '', selectedSubject)) continue;
+            const info = {
+              title: String(entry.title || '').trim(),
+              source: 'Online' as AssessmentSourceTag,
+              date: formatShortDateId(entry.updatedAtIso),
+            };
+            if (entry.category === 'tugas' && typeof entry.arrayIndex === 'number' && entry.arrayIndex >= 0) {
+              if (!tugasMeta[entry.arrayIndex] || (!tugasMeta[entry.arrayIndex].title && info.title)) {
+                tugasMeta[entry.arrayIndex] = info;
+              }
+            } else if (
+              entry.category === 'ulanganHarian' &&
+              typeof entry.arrayIndex === 'number' &&
+              entry.arrayIndex >= 0
+            ) {
+              if (!uhMeta[entry.arrayIndex] || (!uhMeta[entry.arrayIndex].title && info.title)) {
+                uhMeta[entry.arrayIndex] = info;
+              }
+            } else if (entry.category === 'pts' && (!ptsMeta || (!ptsMeta.title && info.title))) {
+              ptsMeta = info;
+            } else if (entry.category === 'pas' && (!pasMeta || (!pasMeta.title && info.title))) {
+              pasMeta = info;
+            }
+          }
+        }
+
+        // 2. Metadata Koreksi Foto Offline (array)
+        const offlineArr = rawDoc.offlineAssessmentsMeta;
+        if (Array.isArray(offlineArr)) {
+          for (const entry of offlineArr as OfflineAssessmentMetaEntry[]) {
+            if (!entry || typeof entry !== 'object') continue;
+            if (inferOfflineMetaSemester(entry) !== activeSemester) continue;
+            if (!areSubjectNamesEquivalent(entry.subject || '', selectedSubject)) continue;
+            const info = {
+              title: String(entry.title || '').trim(),
+              source: 'Foto' as AssessmentSourceTag,
+              date: formatShortDateId(entry.assessmentDate || entry.updatedAtIso || entry.savedAtIso),
+            };
+            if (entry.category === 'tugas' && typeof entry.arrayIndex === 'number' && entry.arrayIndex >= 0) {
+              if (!tugasMeta[entry.arrayIndex] || (!tugasMeta[entry.arrayIndex].title && info.title)) {
+                tugasMeta[entry.arrayIndex] = info;
+              }
+            } else if (
+              entry.category === 'ulanganHarian' &&
+              typeof entry.arrayIndex === 'number' &&
+              entry.arrayIndex >= 0
+            ) {
+              if (!uhMeta[entry.arrayIndex] || (!uhMeta[entry.arrayIndex].title && info.title)) {
+                uhMeta[entry.arrayIndex] = info;
+              }
+            } else if (entry.category === 'pts' && (!ptsMeta || (!ptsMeta.title && info.title))) {
+              ptsMeta = info;
+            } else if (entry.category === 'pas' && (!pasMeta || (!pasMeta.title && info.title))) {
+              pasMeta = info;
+            }
+          }
+        }
+      }
+    }
+
+    const computeStats = (vals: string[]): { filledCount: number; avgScore: number | null } => {
+      let sum = 0;
+      let count = 0;
+      for (const v of vals) {
+        const clean = String(v ?? '').replace(',', '.').trim();
+        if (!clean) continue;
+        const n = parseFloat(clean);
+        if (Number.isFinite(n)) {
+          sum += n;
+          count++;
+        }
+      }
+      return {
+        filledCount: count,
+        avgScore: count > 0 ? Math.round(((sum / count) + Number.EPSILON) * 100) / 100 : null,
+      };
+    };
+
+    const tugas: SavedSlotMetaInfo[] = Array.from({ length: tugasColCount }).map((_, i) => {
+      const stats = computeStats(students.map((st) => gridDraft[st.id]?.tugas?.[i] ?? ''));
+      const m = tugasMeta[i];
+      return {
+        title: m?.title || '',
+        source: m?.source || 'Manual',
+        date: m?.date || '',
+        ...stats,
+      };
+    });
+
+    const ulanganHarian: SavedSlotMetaInfo[] = Array.from({ length: uhColCount }).map((_, i) => {
+      const stats = computeStats(students.map((st) => gridDraft[st.id]?.ulanganHarian?.[i] ?? ''));
+      const m = uhMeta[i];
+      return {
+        title: m?.title || '',
+        source: m?.source || 'Manual',
+        date: m?.date || '',
+        ...stats,
+      };
+    });
+
+    const ptsStats = computeStats(students.map((st) => gridDraft[st.id]?.pts ?? ''));
+    const pasStats = computeStats(students.map((st) => gridDraft[st.id]?.pas ?? ''));
+
+    const pts: SavedSlotMetaInfo = {
+      title: ptsMeta?.title || '',
+      source: ptsMeta?.source || 'Manual',
+      date: ptsMeta?.date || '',
+      ...ptsStats,
+    };
+
+    const pas: SavedSlotMetaInfo = {
+      title: pasMeta?.title || '',
+      source: pasMeta?.source || 'Manual',
+      date: pasMeta?.date || '',
+      ...pasStats,
+    };
+
+    return { tugas, ulanganHarian, pts, pas };
+  }, [selectedSubject, students, rawGradeDocs, activeSemester, gridDraft, tugasColCount, uhColCount]);
+
+  // Daftar ringkas semua penilaian yang sudah memiliki nilai / metadata tersimpan pada mapel aktif
+  const savedAssessmentChips = useMemo(() => {
+    const chips: Array<{
+      key: string;
+      field: 'tugas' | 'ulanganHarian' | 'pts' | 'pas';
+      colIdx?: number;
+      label: string;
+      accent: 'indigo' | 'emerald' | 'amber' | 'purple';
+      meta: SavedSlotMetaInfo;
+    }> = [];
+
+    subjectColumnMeta.tugas.forEach((m, i) => {
+      if (m.filledCount > 0 || m.title) {
+        chips.push({
+          key: `tugas-${i}`,
+          field: 'tugas',
+          colIdx: i,
+          label: `Tugas ${i + 1}`,
+          accent: 'indigo',
+          meta: m,
+        });
+      }
+    });
+    subjectColumnMeta.ulanganHarian.forEach((m, i) => {
+      if (m.filledCount > 0 || m.title) {
+        chips.push({
+          key: `uh-${i}`,
+          field: 'ulanganHarian',
+          colIdx: i,
+          label: `UH ${i + 1}`,
+          accent: 'emerald',
+          meta: m,
+        });
+      }
+    });
+    if (subjectColumnMeta.pts.filledCount > 0 || subjectColumnMeta.pts.title) {
+      chips.push({
+        key: 'pts',
+        field: 'pts',
+        label: 'UTS',
+        accent: 'amber',
+        meta: subjectColumnMeta.pts,
+      });
+    }
+    if (subjectColumnMeta.pas.filledCount > 0 || subjectColumnMeta.pas.title) {
+      chips.push({
+        key: 'pas',
+        field: 'pas',
+        label: 'UAS',
+        accent: 'purple',
+        meta: subjectColumnMeta.pas,
+      });
+    }
+    return chips;
+  }, [subjectColumnMeta]);
+
+  // Helper metadata slot khusus 1 siswa (untuk modal Rekap per Siswa)
+  const getStudentSlotMeta = (
+    studentId: string,
+    subj: string,
+    field: 'tugas' | 'ulanganHarian' | 'pts' | 'pas',
+    colIdx?: number
+  ): { title: string; source: AssessmentSourceTag; date: string } | null => {
+    const rawDoc = rawGradeDocs[studentId];
+    if (!rawDoc) return null;
+
+    const onlineMap = rawDoc.onlineAssessmentsMeta;
+    if (onlineMap && typeof onlineMap === 'object' && !Array.isArray(onlineMap)) {
+      for (const entry of Object.values(onlineMap) as OnlineAssessmentMetaEntry[]) {
+        if (!entry || (entry.semester || '1') !== activeSemester) continue;
+        if (!areSubjectNamesEquivalent(entry.subject || '', subj)) continue;
+        if (entry.category !== field) continue;
+        if ((field === 'tugas' || field === 'ulanganHarian') && entry.arrayIndex !== colIdx) continue;
+        return {
+          title: String(entry.title || '').trim(),
+          source: 'Online',
+          date: formatShortDateId(entry.updatedAtIso),
+        };
+      }
+    }
+
+    const offlineArr = rawDoc.offlineAssessmentsMeta;
+    if (Array.isArray(offlineArr)) {
+      for (const entry of offlineArr as OfflineAssessmentMetaEntry[]) {
+        if (!entry || inferOfflineMetaSemester(entry) !== activeSemester) continue;
+        if (!areSubjectNamesEquivalent(entry.subject || '', subj)) continue;
+        if (entry.category !== field) continue;
+        if ((field === 'tugas' || field === 'ulanganHarian') && entry.arrayIndex !== colIdx) continue;
+        return {
+          title: String(entry.title || '').trim(),
+          source: 'Foto',
+          date: formatShortDateId(entry.assessmentDate || entry.updatedAtIso || entry.savedAtIso),
+        };
+      }
+    }
+
+    return null;
+  };
 
   // Helper: Unified Rapor average (flat average of ALL entered scores, max 2 decimals)
   const getSubjectAverage = (g?: GradeSubject | null): number | null => {
@@ -438,6 +764,10 @@ export default function GradesGuru() {
 
         const existingDoc = rawGradeDocs[sid] || {};
         const prevSemMap = { ...extractSemesterGrades(existingDoc, activeSemester) };
+        const aliasKey = resolveSubjectKeyInMap(prevSemMap, selectedSubject);
+        if (aliasKey && aliasKey !== selectedSubject) {
+          delete prevSemMap[aliasKey];
+        }
         const cleanedEntry: GradeSubject = {
           tugas: cleanScoreArray(draft.tugas),
           ulanganHarian: cleanScoreArray(draft.ulanganHarian),
@@ -487,6 +817,273 @@ export default function GradesGuru() {
     }
   };
 
+  // Minta hapus / kurangi kolom Tugas, UH, atau kosongkan UTS/UAS
+  const requestDeleteOrReduceColumn = (
+    field: 'tugas' | 'ulanganHarian' | 'pts' | 'pas',
+    colIdx?: number
+  ) => {
+    if (!selectedSubject) return;
+
+    if (field === 'tugas' || field === 'ulanganHarian') {
+      const totalCols = field === 'tugas' ? tugasColCount : uhColCount;
+      const targetIdx = typeof colIdx === 'number' ? colIdx : totalCols - 1;
+      if (targetIdx < 0) return;
+
+      const meta =
+        field === 'tugas'
+          ? subjectColumnMeta.tugas[targetIdx]
+          : subjectColumnMeta.ulanganHarian[targetIdx];
+      const filledCount = meta?.filledCount || 0;
+      const hasMeta = Boolean(meta?.title);
+      const label = field === 'tugas' ? `Tugas ${targetIdx + 1}` : `UH ${targetIdx + 1}`;
+
+      // Jika kolom paling kanan & benar-benar kosong (tanpa nilai & tanpa metadata), langsung kurangi tanpa konfirmasi
+      if (targetIdx === totalCols - 1 && totalCols > 1 && filledCount === 0 && !hasMeta) {
+        if (field === 'tugas') {
+          setExtraTugasCols(Math.max(0, totalCols - 2));
+        } else {
+          setExtraUhCols(Math.max(0, totalCols - 2));
+        }
+        setGridDraft((prev) => {
+          const next: Record<string, GradeSubject> = { ...prev };
+          for (const st of students) {
+            const cur = prev[st.id];
+            if (!cur) continue;
+            if (cur[field].length > targetIdx) {
+              const arr = cur[field].slice(0, targetIdx);
+              next[st.id] = { ...cur, [field]: arr };
+            }
+          }
+          return next;
+        });
+        showNotice(`Kolom kosong ${label} dikurangi.`, 'info', 2500);
+        return;
+      }
+
+      if (totalCols === 1 && filledCount === 0 && !hasMeta) {
+        showNotice(`Minimal harus ada 1 kolom ${field === 'tugas' ? 'Tugas' : 'UH'} dan saat ini sudah kosong.`, 'info', 2500);
+        return;
+      }
+
+      setConfirmDeleteCol({
+        field,
+        colIdx: targetIdx,
+        label,
+        title: meta?.title || undefined,
+        filledCount,
+      });
+      return;
+    }
+
+    // UTS / UAS
+    const meta = field === 'pts' ? subjectColumnMeta.pts : subjectColumnMeta.pas;
+    const label = field === 'pts' ? 'UTS' : 'UAS';
+    if ((meta?.filledCount || 0) === 0 && !meta?.title) {
+      showNotice(`Nilai ${label} untuk ${selectedSubject} sudah kosong.`, 'info', 2500);
+      return;
+    }
+    setConfirmDeleteCol({
+      field,
+      label,
+      title: meta?.title || undefined,
+      filledCount: meta?.filledCount || 0,
+    });
+  };
+
+  // Eksekusi hapus permanen kolom penilaian + re-index metadata online & offline di Firestore
+  const handleConfirmDeleteColumn = async () => {
+    if (!confirmDeleteCol || !selectedSubject) return;
+    const { field, colIdx, label, title } = confirmDeleteCol;
+    setDeletingCol(true);
+    try {
+      const batch = writeBatch(db);
+      let updatedDocs = 0;
+
+      const nextDraft: Record<string, GradeSubject> = {};
+
+      for (const st of students) {
+        const curDraft = gridDraft[st.id] || { tugas: [], ulanganHarian: [], pts: '', pas: '' };
+        let nextRow: GradeSubject;
+        if ((field === 'tugas' || field === 'ulanganHarian') && typeof colIdx === 'number') {
+          const arr = [...curDraft[field]];
+          if (colIdx < arr.length) {
+            arr.splice(colIdx, 1);
+          }
+          nextRow = { ...curDraft, [field]: arr };
+        } else if (field === 'pts') {
+          nextRow = { ...curDraft, pts: '' };
+        } else {
+          nextRow = { ...curDraft, pas: '' };
+        }
+        nextDraft[st.id] = nextRow;
+
+        const existingDoc = rawGradeDocs[st.id];
+        if (!existingDoc) continue;
+
+        const prevSemMap = { ...extractSemesterGrades(existingDoc, activeSemester) };
+        const resolvedKey = resolveSubjectKeyInMap(prevSemMap, selectedSubject);
+        const existingSubj = resolvedKey ? normalizeSubjectEntry(prevSemMap[resolvedKey]) : null;
+
+        let changed = false;
+        const targetSubj: GradeSubject = existingSubj
+          ? {
+              tugas: [...existingSubj.tugas],
+              ulanganHarian: [...existingSubj.ulanganHarian],
+              pts: existingSubj.pts,
+              pas: existingSubj.pas,
+            }
+          : { tugas: [], ulanganHarian: [], pts: '', pas: '' };
+
+        if ((field === 'tugas' || field === 'ulanganHarian') && typeof colIdx === 'number') {
+          if (colIdx < targetSubj[field].length) {
+            targetSubj[field].splice(colIdx, 1);
+            changed = true;
+          }
+        } else if (field === 'pts' && targetSubj.pts !== '') {
+          targetSubj.pts = '';
+          changed = true;
+        } else if (field === 'pas' && targetSubj.pas !== '') {
+          targetSubj.pas = '';
+          changed = true;
+        }
+
+        // Re-index onlineAssessmentsMeta (Record<string, OnlineAssessmentMetaEntry>)
+        let nextOnlineMeta: Record<string, OnlineAssessmentMetaEntry> | undefined;
+        const rawOnline = existingDoc.onlineAssessmentsMeta;
+        if (rawOnline && typeof rawOnline === 'object' && !Array.isArray(rawOnline)) {
+          let metaChanged = false;
+          const rebuilt: Record<string, OnlineAssessmentMetaEntry> = {};
+          for (const [k, entry] of Object.entries(rawOnline) as Array<[string, OnlineAssessmentMetaEntry]>) {
+            if (!entry || typeof entry !== 'object') continue;
+            const sameScope =
+              (entry.semester || '1') === activeSemester &&
+              areSubjectNamesEquivalent(entry.subject || '', selectedSubject) &&
+              entry.category === field;
+            if (!sameScope) {
+              rebuilt[k] = entry;
+              continue;
+            }
+            if ((field === 'tugas' || field === 'ulanganHarian') && typeof colIdx === 'number') {
+              if (entry.arrayIndex === colIdx) {
+                metaChanged = true;
+                continue; // hapus metadata slot yang dihapus
+              }
+              if (typeof entry.arrayIndex === 'number' && entry.arrayIndex > colIdx) {
+                rebuilt[k] = { ...entry, arrayIndex: entry.arrayIndex - 1 };
+                metaChanged = true;
+                continue;
+              }
+              rebuilt[k] = entry;
+            } else {
+              // pts / pas dihapus
+              metaChanged = true;
+            }
+          }
+          if (metaChanged) {
+            nextOnlineMeta = rebuilt;
+            changed = true;
+          }
+        }
+
+        // Re-index offlineAssessmentsMeta (OfflineAssessmentMetaEntry[])
+        let nextOfflineMeta: OfflineAssessmentMetaEntry[] | undefined;
+        const rawOffline = existingDoc.offlineAssessmentsMeta;
+        if (Array.isArray(rawOffline)) {
+          let metaChanged = false;
+          const rebuilt: OfflineAssessmentMetaEntry[] = [];
+          for (const entry of rawOffline as OfflineAssessmentMetaEntry[]) {
+            if (!entry || typeof entry !== 'object') continue;
+            const sameScope =
+              inferOfflineMetaSemester(entry) === activeSemester &&
+              areSubjectNamesEquivalent(entry.subject || '', selectedSubject) &&
+              entry.category === field;
+            if (!sameScope) {
+              rebuilt.push(entry);
+              continue;
+            }
+            if ((field === 'tugas' || field === 'ulanganHarian') && typeof colIdx === 'number') {
+              if (entry.arrayIndex === colIdx) {
+                metaChanged = true;
+                continue;
+              }
+              if (typeof entry.arrayIndex === 'number' && entry.arrayIndex > colIdx) {
+                rebuilt.push({ ...entry, arrayIndex: entry.arrayIndex - 1 });
+                metaChanged = true;
+                continue;
+              }
+              rebuilt.push(entry);
+            } else {
+              metaChanged = true;
+            }
+          }
+          if (metaChanged) {
+            nextOfflineMeta = rebuilt;
+            changed = true;
+          }
+        }
+
+        if (!changed) continue;
+
+        if (resolvedKey && resolvedKey !== selectedSubject) {
+          delete prevSemMap[resolvedKey];
+        }
+        prevSemMap[selectedSubject] = {
+          tugas: cleanScoreArray(targetSubj.tugas),
+          ulanganHarian: cleanScoreArray(targetSubj.ulanganHarian),
+          pts: targetSubj.pts,
+          pas: targetSubj.pas,
+        };
+
+        const writeFields = buildSemesterGradeWriteFields(existingDoc, activeSemester, prevSemMap);
+        const payload: Record<string, any> = {
+          studentId: st.id,
+          studentName: st.name || existingDoc.studentName || '',
+          classId: st.classId || selectedClass,
+          ...writeFields,
+          lastUpdatedAt: new Date().toISOString(),
+          lastUpdatedSemester: activeSemester,
+          lastUpdatedSubject: selectedSubject,
+        };
+        if (nextOnlineMeta !== undefined) payload.onlineAssessmentsMeta = nextOnlineMeta;
+        if (nextOfflineMeta !== undefined) payload.offlineAssessmentsMeta = nextOfflineMeta;
+
+        batch.set(doc(db, 'grades', st.id), payload, { merge: true });
+        updatedDocs++;
+      }
+
+      if (updatedDocs > 0) {
+        await batch.commit();
+      }
+
+      setGridDraft(nextDraft);
+      setDirtyStudentIds(new Set());
+      if (field === 'tugas') {
+        setExtraTugasCols((c) => Math.max(0, Math.min(c, Math.max(0, tugasColCount - 2))));
+      } else if (field === 'ulanganHarian') {
+        setExtraUhCols((c) => Math.max(0, Math.min(c, Math.max(0, uhColCount - 2))));
+      }
+
+      if (userData && updatedDocs > 0) {
+        logActivity(
+          userData.name,
+          selectedClass,
+          `Menghapus kolom ${label}${title ? ` ("${title}")` : ''} pada ${selectedSubject} Semester ${activeSemester} (${updatedDocs} siswa)`
+        ).catch(() => {});
+      }
+
+      setConfirmDeleteCol(null);
+      showNotice(
+        `${label}${title ? ` ("${title}")` : ''} berhasil ${field === 'pts' || field === 'pas' ? 'dikosongkan' : 'dihapus'} dari Input Nilai & Rapor otomatis diperbarui.`,
+        'success'
+      );
+    } catch (err: any) {
+      console.error('Delete column error:', err);
+      showNotice(`Gagal menghapus ${label}: ${err?.message || 'Coba lagi.'}`, 'error');
+    } finally {
+      setDeletingCol(false);
+    }
+  };
+
   // Sync Online Assignments handler (semester-aware, anti-duplicate upsert)
   const handleSyncAssignments = async () => {
     setSyncingAssignments(true);
@@ -517,10 +1114,14 @@ export default function GradesGuru() {
   // Per-student all-subjects modal handlers
   const openGradeModal = (student: Student) => {
     setEditingStudent(student);
-    const existingGrades = grades[student.id] || {};
     const initTemp: Record<string, GradeSubject> = {};
     subjects.forEach((subj) => {
-      const g = existingGrades[subj] || { tugas: [], ulanganHarian: [], pts: '', pas: '' };
+      const g = getResolvedStudentSubject(student.id, subj) || {
+        tugas: [],
+        ulanganHarian: [],
+        pts: '',
+        pas: '',
+      };
       initTemp[subj] = {
         tugas: g.tugas.length > 0 ? [...g.tugas] : [''],
         ulanganHarian: g.ulanganHarian.length > 0 ? [...g.ulanganHarian] : [''],
@@ -601,6 +1202,10 @@ export default function GradesGuru() {
       };
 
       for (const [subj, g] of Object.entries(tempGrades)) {
+        const aliasKey = resolveSubjectKeyInMap(nextSemMap, subj);
+        if (aliasKey && aliasKey !== subj) {
+          delete nextSemMap[aliasKey];
+        }
         nextSemMap[subj] = {
           tugas: cleanScoreArray(g.tugas),
           ulanganHarian: cleanScoreArray(g.ulanganHarian),
@@ -740,7 +1345,13 @@ export default function GradesGuru() {
     const head = [['No', 'Mata Pelajaran', 'KKM', 'Tugas', 'UH', 'UTS', 'UAS', 'Nilai Rapor']];
 
     const tableBody = subjects.map((subj, idx) => {
-      const g = studentGrades[subj] || { tugas: [], ulanganHarian: [], pts: '', pas: '' };
+      const resolvedKey = resolveSubjectKeyInMap(studentGrades, subj);
+      const g = (resolvedKey ? studentGrades[resolvedKey] : undefined) || {
+        tugas: [],
+        ulanganHarian: [],
+        pts: '',
+        pas: '',
+      };
       const avg = getSubjectAverage(g);
       if (avg !== null) {
         totalScore += avg;
@@ -1124,6 +1735,7 @@ export default function GradesGuru() {
                     setDirtyStudentIds(new Set());
                     setExtraTugasCols(0);
                     setExtraUhCols(0);
+                    setConfirmDeleteCol(null);
                   }}
                   className="px-3.5 py-2 bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 rounded-xl text-sm font-bold text-indigo-800 dark:text-indigo-200 outline-none focus:ring-2 focus:ring-indigo-500"
                 >
@@ -1146,23 +1758,51 @@ export default function GradesGuru() {
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => setExtraTugasCols((c) => Math.min(11, c + 1))}
-                  className="px-2.5 py-1.5 text-xs font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 border border-indigo-200 dark:border-indigo-800 rounded-xl flex items-center gap-1 cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Kolom Tugas</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setExtraUhCols((c) => Math.min(9, c + 1))}
-                  className="px-2.5 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 border border-emerald-200 dark:border-emerald-800 rounded-xl flex items-center gap-1 cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Kolom UH</span>
-                </button>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <div className="inline-flex items-center rounded-xl border border-indigo-200 dark:border-indigo-800 overflow-hidden bg-indigo-50 dark:bg-indigo-950/60">
+                  <button
+                    type="button"
+                    onClick={() => setExtraTugasCols((c) => Math.min(11, Math.max(c, tugasColCount - 1) + 1))}
+                    disabled={tugasColCount >= 12}
+                    className="px-2.5 py-1.5 text-xs font-bold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                    title="Tambah kolom Tugas baru"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Tugas</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => requestDeleteOrReduceColumn('tugas')}
+                    disabled={deletingCol}
+                    className="px-2 py-1.5 text-xs font-bold text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-950/60 border-l border-indigo-200 dark:border-indigo-800 flex items-center gap-0.5 cursor-pointer disabled:opacity-40"
+                    title="Kurangi / hapus kolom Tugas terakhir"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="inline-flex items-center rounded-xl border border-emerald-200 dark:border-emerald-800 overflow-hidden bg-emerald-50 dark:bg-emerald-950/60">
+                  <button
+                    type="button"
+                    onClick={() => setExtraUhCols((c) => Math.min(9, Math.max(c, uhColCount - 1) + 1))}
+                    disabled={uhColCount >= 10}
+                    className="px-2.5 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                    title="Tambah kolom Ulangan Harian (UH) baru"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>UH</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => requestDeleteOrReduceColumn('ulanganHarian')}
+                    disabled={deletingCol}
+                    className="px-2 py-1.5 text-xs font-bold text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-950/60 border-l border-emerald-200 dark:border-emerald-800 flex items-center gap-0.5 cursor-pointer disabled:opacity-40"
+                    title="Kurangi / hapus kolom UH terakhir"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   onClick={handleSaveGridSubject}
@@ -1185,34 +1825,324 @@ export default function GradesGuru() {
               </div>
             </div>
 
+            {/* Daftar Nilai Tersimpan (memudahkan guru mengingat & menghapus tugas/UH/UTS/UAS) */}
+            <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/30">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowSavedBar((v) => !v)}
+                  className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-200 hover:text-indigo-700 dark:hover:text-indigo-300 cursor-pointer"
+                >
+                  <ClipboardList className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                  <span>
+                    Daftar Nilai Tersimpan — {selectedSubject} ({savedAssessmentChips.length})
+                  </span>
+                  {showSavedBar ? (
+                    <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                  )}
+                </button>
+                <span className="text-[11px] text-slate-400 hidden sm:inline">
+                  Klik ikon tempat sampah pada kartu atau header kolom untuk menghapus penilaian
+                </span>
+              </div>
+
+              {showSavedBar && (
+                <div className="mt-2">
+                  {savedAssessmentChips.length === 0 ? (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 italic">
+                      Belum ada nilai tersimpan untuk <b>{selectedSubject}</b> pada Semester {activeSemester}. Masukkan angka langsung di tabel di bawah, sinkronkan Tugas Online, atau gunakan Koreksi Foto.
+                    </p>
+                  ) : (
+                    <div className="flex flex-wrap gap-2">
+                      {savedAssessmentChips.map((chip) => {
+                        const borderClass =
+                          chip.accent === 'indigo'
+                            ? 'border-indigo-200 dark:border-indigo-800/80 bg-white dark:bg-slate-850'
+                            : chip.accent === 'emerald'
+                            ? 'border-emerald-200 dark:border-emerald-800/80 bg-white dark:bg-slate-850'
+                            : chip.accent === 'amber'
+                            ? 'border-amber-200 dark:border-amber-800/80 bg-white dark:bg-slate-850'
+                            : 'border-purple-200 dark:border-purple-800/80 bg-white dark:bg-slate-850';
+                        const labelClass =
+                          chip.accent === 'indigo'
+                            ? 'text-indigo-700 dark:text-indigo-300'
+                            : chip.accent === 'emerald'
+                            ? 'text-emerald-700 dark:text-emerald-300'
+                            : chip.accent === 'amber'
+                            ? 'text-amber-700 dark:text-amber-300'
+                            : 'text-purple-700 dark:text-purple-300';
+                        return (
+                          <div
+                            key={chip.key}
+                            className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl border shadow-2xs text-[11px] ${borderClass}`}
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className={`font-extrabold ${labelClass}`}>{chip.label}</span>
+                                <span
+                                  className={`px-1.5 py-0.2 rounded-md border text-[9px] font-bold uppercase tracking-wide ${getSourceBadgeClasses(
+                                    chip.meta.source
+                                  )}`}
+                                >
+                                  {chip.meta.source}
+                                </span>
+                                {chip.meta.date && (
+                                  <span className="text-[10px] text-slate-400">{chip.meta.date}</span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-slate-600 dark:text-slate-300 truncate max-w-[200px]">
+                                {chip.meta.title ? (
+                                  <span className="font-semibold" title={chip.meta.title}>
+                                    {chip.meta.title} ·{' '}
+                                  </span>
+                                ) : null}
+                                <span>
+                                  {chip.meta.filledCount}/{students.length} siswa
+                                  {chip.meta.avgScore !== null
+                                    ? ` · Rata ${formatScoreId(chip.meta.avgScore, 2)}`
+                                    : ''}
+                                </span>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={deletingCol}
+                              onClick={() => requestDeleteOrReduceColumn(chip.field, chip.colIdx)}
+                              className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer shrink-0"
+                              title={`Hapus nilai ${chip.label}${chip.meta.title ? ` (${chip.meta.title})` : ''}`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Banner Konfirmasi Inline Hapus Kolom Penilaian (tanpa window.confirm) */}
+            {confirmDeleteCol && (
+              <div className="mx-4 my-3 p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                <div className="flex items-start gap-2.5 text-rose-900 dark:text-rose-200">
+                  <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">
+                      {confirmDeleteCol.field === 'pts' || confirmDeleteCol.field === 'pas'
+                        ? `Kosongkan nilai ${confirmDeleteCol.label}`
+                        : `Hapus kolom ${confirmDeleteCol.label}`}
+                      {confirmDeleteCol.title ? ` ("${confirmDeleteCol.title}")` : ''}?
+                    </p>
+                    <p className="text-[11px] text-rose-700 dark:text-rose-300 mt-0.5">
+                      {confirmDeleteCol.filledCount > 0
+                        ? `${confirmDeleteCol.filledCount} siswa di ${selectedClass} memiliki nilai di kolom ini. Penghapusan bersifat permanen dan nilai Rapor akan dihitung ulang otomatis.`
+                        : `Metadata kolom ini akan dihapus dari ${selectedSubject} Semester ${activeSemester}.`}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0 pl-6 sm:pl-0">
+                  <button
+                    type="button"
+                    disabled={deletingCol}
+                    onClick={() => setConfirmDeleteCol(null)}
+                    className="px-3 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-bold text-[11px] hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deletingCol}
+                    onClick={handleConfirmDeleteColumn}
+                    className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] flex items-center gap-1 shadow-xs cursor-pointer disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{deletingCol ? 'Menghapus...' : 'Ya, Hapus Permanen'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Spreadsheet Table */}
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
-                    <th className="px-3 py-3 font-bold text-center w-10 sticky left-0 bg-slate-50 dark:bg-slate-800 z-10">
+                  <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 align-top">
+                    <th className="px-3 py-3 font-bold text-center w-10 sticky left-0 bg-slate-50 dark:bg-slate-800 z-10 align-middle">
                       No
                     </th>
-                    <th className="px-3 py-3 font-bold min-w-[170px] sticky left-10 bg-slate-50 dark:bg-slate-800 z-10 border-r border-slate-200 dark:border-slate-700">
+                    <th className="px-3 py-3 font-bold min-w-[170px] sticky left-10 bg-slate-50 dark:bg-slate-800 z-10 border-r border-slate-200 dark:border-slate-700 align-middle">
                       Nama Siswa
                     </th>
-                    {Array.from({ length: tugasColCount }).map((_, i) => (
-                      <th key={`th-t-${i}`} className="px-2 py-3 font-bold text-center min-w-[74px] text-indigo-700 dark:text-indigo-300">
-                        Tugas {i + 1}
-                      </th>
-                    ))}
-                    {Array.from({ length: uhColCount }).map((_, i) => (
-                      <th key={`th-uh-${i}`} className="px-2 py-3 font-bold text-center min-w-[74px] text-emerald-700 dark:text-emerald-300">
-                        UH {i + 1}
-                      </th>
-                    ))}
-                    <th className="px-2 py-3 font-bold text-center min-w-[76px] text-amber-700 dark:text-amber-300">
-                      UTS
+                    {Array.from({ length: tugasColCount }).map((_, i) => {
+                      const meta = subjectColumnMeta.tugas[i];
+                      const canDelete = tugasColCount > 1 || (meta?.filledCount || 0) > 0 || Boolean(meta?.title);
+                      return (
+                        <th
+                          key={`th-t-${i}`}
+                          className="px-2 py-2.5 font-bold text-center min-w-[92px] text-indigo-700 dark:text-indigo-300"
+                        >
+                          <div className="flex items-center justify-center gap-1">
+                            <span>Tugas {i + 1}</span>
+                            {canDelete && (
+                              <button
+                                type="button"
+                                disabled={deletingCol}
+                                onClick={() => requestDeleteOrReduceColumn('tugas', i)}
+                                className="p-0.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer"
+                                title={`Hapus kolom Tugas ${i + 1}`}
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                          {meta && (meta.title || meta.source !== 'Manual') && (
+                            <div className="mt-0.5 flex flex-col items-center gap-0.5 font-normal">
+                              {meta.title && (
+                                <span
+                                  className="text-[9px] text-slate-500 dark:text-slate-400 truncate max-w-[86px] block"
+                                  title={meta.title}
+                                >
+                                  {meta.title}
+                                </span>
+                              )}
+                              {meta.source !== 'Manual' && (
+                                <span
+                                  className={`px-1 rounded border text-[8px] font-bold uppercase ${getSourceBadgeClasses(
+                                    meta.source
+                                  )}`}
+                                >
+                                  {meta.source}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </th>
+                      );
+                    })}
+                    {Array.from({ length: uhColCount }).map((_, i) => {
+                      const meta = subjectColumnMeta.ulanganHarian[i];
+                      const canDelete = uhColCount > 1 || (meta?.filledCount || 0) > 0 || Boolean(meta?.title);
+                      return (
+                        <th
+                          key={`th-uh-${i}`}
+                          className="px-2 py-2.5 font-bold text-center min-w-[92px] text-emerald-700 dark:text-emerald-300"
+                        >
+                          <div className="flex items-center justify-center gap-1">
+                            <span>UH {i + 1}</span>
+                            {canDelete && (
+                              <button
+                                type="button"
+                                disabled={deletingCol}
+                                onClick={() => requestDeleteOrReduceColumn('ulanganHarian', i)}
+                                className="p-0.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer"
+                                title={`Hapus kolom UH ${i + 1}`}
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                          {meta && (meta.title || meta.source !== 'Manual') && (
+                            <div className="mt-0.5 flex flex-col items-center gap-0.5 font-normal">
+                              {meta.title && (
+                                <span
+                                  className="text-[9px] text-slate-500 dark:text-slate-400 truncate max-w-[86px] block"
+                                  title={meta.title}
+                                >
+                                  {meta.title}
+                                </span>
+                              )}
+                              {meta.source !== 'Manual' && (
+                                <span
+                                  className={`px-1 rounded border text-[8px] font-bold uppercase ${getSourceBadgeClasses(
+                                    meta.source
+                                  )}`}
+                                >
+                                  {meta.source}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </th>
+                      );
+                    })}
+                    <th className="px-2 py-2.5 font-bold text-center min-w-[84px] text-amber-700 dark:text-amber-300">
+                      <div className="flex items-center justify-center gap-1">
+                        <span>UTS</span>
+                        {(subjectColumnMeta.pts.filledCount > 0 || subjectColumnMeta.pts.title) && (
+                          <button
+                            type="button"
+                            disabled={deletingCol}
+                            onClick={() => requestDeleteOrReduceColumn('pts')}
+                            className="p-0.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer"
+                            title="Kosongkan nilai UTS"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                      {(subjectColumnMeta.pts.title || subjectColumnMeta.pts.source !== 'Manual') && (
+                        <div className="mt-0.5 flex flex-col items-center gap-0.5 font-normal">
+                          {subjectColumnMeta.pts.title && (
+                            <span
+                              className="text-[9px] text-slate-500 dark:text-slate-400 truncate max-w-[80px] block"
+                              title={subjectColumnMeta.pts.title}
+                            >
+                              {subjectColumnMeta.pts.title}
+                            </span>
+                          )}
+                          {subjectColumnMeta.pts.source !== 'Manual' && (
+                            <span
+                              className={`px-1 rounded border text-[8px] font-bold uppercase ${getSourceBadgeClasses(
+                                subjectColumnMeta.pts.source
+                              )}`}
+                            >
+                              {subjectColumnMeta.pts.source}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </th>
-                    <th className="px-2 py-3 font-bold text-center min-w-[76px] text-purple-700 dark:text-purple-300">
-                      UAS
+                    <th className="px-2 py-2.5 font-bold text-center min-w-[84px] text-purple-700 dark:text-purple-300">
+                      <div className="flex items-center justify-center gap-1">
+                        <span>UAS</span>
+                        {(subjectColumnMeta.pas.filledCount > 0 || subjectColumnMeta.pas.title) && (
+                          <button
+                            type="button"
+                            disabled={deletingCol}
+                            onClick={() => requestDeleteOrReduceColumn('pas')}
+                            className="p-0.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer"
+                            title="Kosongkan nilai UAS"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                      {(subjectColumnMeta.pas.title || subjectColumnMeta.pas.source !== 'Manual') && (
+                        <div className="mt-0.5 flex flex-col items-center gap-0.5 font-normal">
+                          {subjectColumnMeta.pas.title && (
+                            <span
+                              className="text-[9px] text-slate-500 dark:text-slate-400 truncate max-w-[80px] block"
+                              title={subjectColumnMeta.pas.title}
+                            >
+                              {subjectColumnMeta.pas.title}
+                            </span>
+                          )}
+                          {subjectColumnMeta.pas.source !== 'Manual' && (
+                            <span
+                              className={`px-1 rounded border text-[8px] font-bold uppercase ${getSourceBadgeClasses(
+                                subjectColumnMeta.pas.source
+                              )}`}
+                            >
+                              {subjectColumnMeta.pas.source}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </th>
-                    <th className="px-3 py-3 font-bold text-center min-w-[100px] bg-emerald-50/80 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 border-l border-emerald-200 dark:border-emerald-800">
+                    <th className="px-3 py-3 font-bold text-center min-w-[100px] bg-emerald-50/80 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 border-l border-emerald-200 dark:border-emerald-800 align-middle">
                       Nilai Rapor
                     </th>
                   </tr>
@@ -1360,7 +2290,8 @@ export default function GradesGuru() {
                   let sum = 0;
                   let count = 0;
                   subjects.forEach((s) => {
-                    const avg = getSubjectAverage(studentGrades[s]);
+                    const resolvedKey = resolveSubjectKeyInMap(studentGrades, s);
+                    const avg = getSubjectAverage(resolvedKey ? studentGrades[resolvedKey] : undefined);
                     if (avg !== null) {
                       sum += avg;
                       count++;
@@ -1518,32 +2449,59 @@ export default function GradesGuru() {
                             Nilai Tugas
                           </p>
                           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                            {currentGrade.tugas.map((t, index) => (
-                              <div key={`tugas-${index}`} className="relative">
-                                <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-0.5">
-                                  Tugas {index + 1}
-                                </label>
-                                <div className="flex items-center">
-                                  <input
-                                    type="text"
-                                    inputMode="decimal"
-                                    value={t}
-                                    onChange={(e) => handleTugasChange(subj, index, e.target.value)}
-                                    className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-white rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none text-xs font-semibold pr-7"
-                                    placeholder="0-100"
-                                  />
-                                  {currentGrade.tugas.length > 1 && (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleRemoveTugas(subj, index)}
-                                      className="absolute right-1.5 text-slate-400 hover:text-red-500 p-0.5 cursor-pointer"
+                            {currentGrade.tugas.map((t, index) => {
+                              const slotMeta = getStudentSlotMeta(editingStudent.id, subj, 'tugas', index);
+                              return (
+                                <div key={`tugas-${index}`} className="relative">
+                                  <div className="flex items-center justify-between gap-1 mb-0.5">
+                                    <label className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
+                                      Tugas {index + 1}
+                                    </label>
+                                    {slotMeta && (
+                                      <span
+                                        className={`px-1 rounded border text-[8px] font-bold uppercase shrink-0 ${getSourceBadgeClasses(
+                                          slotMeta.source
+                                        )}`}
+                                      >
+                                        {slotMeta.source}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {slotMeta?.title && (
+                                    <p
+                                      className="text-[10px] text-slate-400 truncate mb-0.5"
+                                      title={`${slotMeta.title}${slotMeta.date ? ` (${slotMeta.date})` : ''}`}
                                     >
-                                      <Trash2 className="w-3 h-3" />
-                                    </button>
+                                      {slotMeta.title}
+                                    </p>
                                   )}
+                                  <div className="relative flex items-center">
+                                    <input
+                                      type="text"
+                                      inputMode="decimal"
+                                      value={t}
+                                      onChange={(e) => handleTugasChange(subj, index, e.target.value)}
+                                      className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-white rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none text-xs font-semibold pr-7"
+                                      placeholder="0-100"
+                                    />
+                                    {(currentGrade.tugas.length > 1 || String(t).trim() !== '') && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRemoveTugas(subj, index)}
+                                        className="absolute right-1.5 text-slate-400 hover:text-red-500 p-0.5 cursor-pointer"
+                                        title={
+                                          currentGrade.tugas.length > 1
+                                            ? `Hapus Tugas ${index + 1}`
+                                            : `Kosongkan Tugas ${index + 1}`
+                                        }
+                                      >
+                                        <Trash2 className="w-3 h-3" />
+                                      </button>
+                                    )}
+                                  </div>
                                 </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         </div>
 
@@ -1552,32 +2510,59 @@ export default function GradesGuru() {
                             Ulangan Harian (UH)
                           </p>
                           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                            {currentGrade.ulanganHarian.map((t, index) => (
-                              <div key={`uh-${index}`} className="relative">
-                                <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-0.5">
-                                  UH {index + 1}
-                                </label>
-                                <div className="flex items-center">
-                                  <input
-                                    type="text"
-                                    inputMode="decimal"
-                                    value={t}
-                                    onChange={(e) => handleUlanganHarianChange(subj, index, e.target.value)}
-                                    className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-white rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none text-xs font-semibold pr-7"
-                                    placeholder="0-100"
-                                  />
-                                  {currentGrade.ulanganHarian.length > 1 && (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleRemoveUlanganHarian(subj, index)}
-                                      className="absolute right-1.5 text-slate-400 hover:text-red-500 p-0.5 cursor-pointer"
+                            {currentGrade.ulanganHarian.map((t, index) => {
+                              const slotMeta = getStudentSlotMeta(editingStudent.id, subj, 'ulanganHarian', index);
+                              return (
+                                <div key={`uh-${index}`} className="relative">
+                                  <div className="flex items-center justify-between gap-1 mb-0.5">
+                                    <label className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
+                                      UH {index + 1}
+                                    </label>
+                                    {slotMeta && (
+                                      <span
+                                        className={`px-1 rounded border text-[8px] font-bold uppercase shrink-0 ${getSourceBadgeClasses(
+                                          slotMeta.source
+                                        )}`}
+                                      >
+                                        {slotMeta.source}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {slotMeta?.title && (
+                                    <p
+                                      className="text-[10px] text-slate-400 truncate mb-0.5"
+                                      title={`${slotMeta.title}${slotMeta.date ? ` (${slotMeta.date})` : ''}`}
                                     >
-                                      <Trash2 className="w-3 h-3" />
-                                    </button>
+                                      {slotMeta.title}
+                                    </p>
                                   )}
+                                  <div className="relative flex items-center">
+                                    <input
+                                      type="text"
+                                      inputMode="decimal"
+                                      value={t}
+                                      onChange={(e) => handleUlanganHarianChange(subj, index, e.target.value)}
+                                      className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-white rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none text-xs font-semibold pr-7"
+                                      placeholder="0-100"
+                                    />
+                                    {(currentGrade.ulanganHarian.length > 1 || String(t).trim() !== '') && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRemoveUlanganHarian(subj, index)}
+                                        className="absolute right-1.5 text-slate-400 hover:text-red-500 p-0.5 cursor-pointer"
+                                        title={
+                                          currentGrade.ulanganHarian.length > 1
+                                            ? `Hapus UH ${index + 1}`
+                                            : `Kosongkan UH ${index + 1}`
+                                        }
+                                      >
+                                        <Trash2 className="w-3 h-3" />
+                                      </button>
+                                    )}
+                                  </div>
                                 </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         </div>
                       </div>
@@ -1588,9 +2573,32 @@ export default function GradesGuru() {
                         </p>
                         <div className="grid grid-cols-2 gap-2.5">
                           <div>
-                            <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-0.5">
-                              UTS (PTS)
-                            </label>
+                            {(() => {
+                              const ptsMeta = getStudentSlotMeta(editingStudent.id, subj, 'pts');
+                              return (
+                                <>
+                                  <div className="flex items-center justify-between gap-1 mb-0.5">
+                                    <label className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                      UTS (PTS)
+                                    </label>
+                                    {ptsMeta && (
+                                      <span
+                                        className={`px-1 rounded border text-[8px] font-bold uppercase ${getSourceBadgeClasses(
+                                          ptsMeta.source
+                                        )}`}
+                                      >
+                                        {ptsMeta.source}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {ptsMeta?.title && (
+                                    <p className="text-[10px] text-slate-400 truncate mb-0.5" title={ptsMeta.title}>
+                                      {ptsMeta.title}
+                                    </p>
+                                  )}
+                                </>
+                              );
+                            })()}
                             <input
                               type="text"
                               inputMode="decimal"
@@ -1601,9 +2609,32 @@ export default function GradesGuru() {
                             />
                           </div>
                           <div>
-                            <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-0.5">
-                              UAS (PAS)
-                            </label>
+                            {(() => {
+                              const pasMeta = getStudentSlotMeta(editingStudent.id, subj, 'pas');
+                              return (
+                                <>
+                                  <div className="flex items-center justify-between gap-1 mb-0.5">
+                                    <label className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                      UAS (PAS)
+                                    </label>
+                                    {pasMeta && (
+                                      <span
+                                        className={`px-1 rounded border text-[8px] font-bold uppercase ${getSourceBadgeClasses(
+                                          pasMeta.source
+                                        )}`}
+                                      >
+                                        {pasMeta.source}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {pasMeta?.title && (
+                                    <p className="text-[10px] text-slate-400 truncate mb-0.5" title={pasMeta.title}>
+                                      {pasMeta.title}
+                                    </p>
+                                  )}
+                                </>
+                              );
+                            })()}
                             <input
                               type="text"
                               inputMode="decimal"

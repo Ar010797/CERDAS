@@ -28,6 +28,7 @@ export interface RevisionLogEntry {
 export interface OfflineAssessmentMetaEntry {
   historyId: string;
   slotKey?: string;
+  semester?: '1' | '2';
   subject: string;
   category: GraderAssessmentCategory;
   title: string;
@@ -225,6 +226,7 @@ export function upsertSubjectGradeNoDuplicate(
   params: {
     historyId: string;
     slotKey: string;
+    semester?: '1' | '2';
     subject: string;
     category: GraderAssessmentCategory;
     title: string;
@@ -312,6 +314,7 @@ export function upsertSubjectGradeNoDuplicate(
   const nextEntry: OfflineAssessmentMetaEntry = {
     historyId: params.historyId,
     slotKey: params.slotKey,
+    ...(params.semester ? { semester: params.semester } : {}),
     subject: params.subject,
     category: params.category,
     title: params.title,
@@ -373,4 +376,324 @@ export function buildRevisionDiff(
   }
 
   return changes.slice(0, 25);
+}
+
+const USELESS_OBJECT_STRING_RE = /^\[object\s+[^\]]+\]$/i;
+
+function isMeaningfulText(val: unknown): val is string {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  return trimmed.length > 0 && !USELESS_OBJECT_STRING_RE.test(trimmed);
+}
+
+/**
+ * Safely extract a readable plain-text message from ANY unknown error value:
+ * Error instances, nested Vercel/Gemini JSON objects (`{ error: { code, message, details } }`),
+ * ProgressEvent/DOMException objects, JSON strings, or plain strings.
+ * NEVER outputs `[object Object]` and NEVER runs JSON.parse on an already-parsed object.
+ */
+export function extractReadableErrorMessage(
+  input: unknown,
+  fallback = 'Terjadi kesalahan saat memproses koreksi foto. Silakan coba lagi.',
+  depth = 0
+): string {
+  if (depth > 5 || input === null || input === undefined) return fallback;
+
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!trimmed || USELESS_OBJECT_STRING_RE.test(trimmed)) return fallback;
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        const extracted = extractReadableErrorMessage(parsed, '', depth + 1);
+        if (isMeaningfulText(extracted)) return extracted;
+      } catch {
+        // Not valid JSON; treat as regular text
+      }
+    }
+    return trimmed;
+  }
+
+  if (typeof input === 'number' || typeof input === 'boolean') {
+    return String(input);
+  }
+
+  if (Array.isArray(input)) {
+    const parts = input
+      .map((item) => extractReadableErrorMessage(item, '', depth + 1))
+      .filter((s) => isMeaningfulText(s));
+    if (parts.length > 0) return Array.from(new Set(parts)).join('; ');
+    return fallback;
+  }
+
+  if (typeof input === 'object') {
+    const obj = input as Record<string, unknown>;
+
+    // DOM / WebView Event or ProgressEvent (FileReader/Image/XHR errors)
+    if (typeof obj.type === 'string' && 'target' in obj && !('message' in obj) && !('error' in obj)) {
+      if (obj.type === 'timeout') return 'Waktu tunggu koneksi habis. Silakan coba lagi.';
+      if (obj.type === 'abort') return 'Proses dibatalkan sebelum selesai.';
+      return `Koneksi atau pembacaan berkas gagal (${obj.type}).`;
+    }
+
+    // Priority extraction fields (error.message, error.error, error.details, statusText, etc.)
+    const primaryKeys = [
+      'message',
+      'error',
+      'errorMessage',
+      'detail',
+      'details',
+      'reason',
+      'description',
+      'title',
+      'statusText',
+      'cause'
+    ];
+
+    const collected: string[] = [];
+    for (const key of primaryKeys) {
+      if (!(key in obj)) continue;
+      const val = obj[key];
+      if (val === undefined || val === null || val === input) continue;
+      const text = extractReadableErrorMessage(val, '', depth + 1);
+      if (isMeaningfulText(text)) {
+        collected.push(text);
+        // Prefer crisp single primary message unless we also have distinct concise detail
+        if (key === 'message' || key === 'error') {
+          const detailText =
+            key === 'message' && obj.details !== undefined
+              ? extractReadableErrorMessage(obj.details, '', depth + 1)
+              : '';
+          if (isMeaningfulText(detailText) && !text.includes(detailText) && detailText.length <= 140) {
+            return `${text} (${detailText})`;
+          }
+          return text;
+        }
+      }
+    }
+
+    if (collected.length > 0) {
+      return collected[0];
+    }
+
+    // Check error code + HTTP status combo
+    const codeVal = isMeaningfulText(obj.errorCode)
+      ? obj.errorCode.trim()
+      : isMeaningfulText(obj.code)
+        ? obj.code.trim()
+        : typeof obj.code === 'number'
+          ? String(obj.code)
+          : '';
+    const statusVal =
+      typeof obj.status === 'number' && obj.status > 0
+        ? `HTTP ${obj.status}`
+        : isMeaningfulText(obj.status)
+          ? obj.status.trim()
+          : '';
+    if (codeVal && statusVal && codeVal !== statusVal) {
+      return `Kesalahan server (${codeVal}, ${statusVal}).`;
+    }
+    if (codeVal) return `Kesalahan server (${codeVal}).`;
+    if (statusVal) return `Kesalahan server (${statusVal}).`;
+
+    // Safe JSON fallback for unknown structured objects
+    try {
+      const json = JSON.stringify(obj);
+      if (json && json !== '{}' && json !== '[]') {
+        return json.length > 220 ? `${json.slice(0, 220)}...` : json;
+      }
+    } catch {
+      // ignore circular structure
+    }
+  }
+
+  return fallback;
+}
+
+/**
+ * Translate a parsed JSON error payload (including Vercel's `{ error: { code, message } }`,
+ * Gemini API errors, or our own `{ success: false, error, errorCode, requestId }`)
+ * into a clear, teacher-friendly Indonesian message.
+ */
+export function formatHostingErrorPayload(
+  data: unknown,
+  httpStatus?: number,
+  statusText?: string,
+  rawText?: string
+): { message: string; code: string; requestId: string; retryable: boolean; needsReload: boolean } {
+  const obj = data && typeof data === 'object' && !Array.isArray(data) ? (data as Record<string, any>) : null;
+  const nestedErr =
+    obj?.error && typeof obj.error === 'object' && !Array.isArray(obj.error)
+      ? (obj.error as Record<string, any>)
+      : null;
+
+  const requestId = isMeaningfulText(obj?.requestId) ? obj.requestId.trim() : '';
+  const rawCode = String(
+    obj?.errorCode || nestedErr?.code || obj?.code || nestedErr?.status || ''
+  )
+    .trim()
+    .toUpperCase();
+
+  const rawExtracted = extractReadableErrorMessage(
+    obj ? obj.error ?? obj.message ?? obj.details ?? obj : rawText,
+    ''
+  );
+  const lowerMsg = rawExtracted.toLowerCase();
+  const status = Number(httpStatus || nestedErr?.status || obj?.status || 0);
+  const statusSuffix = status > 0 ? ` (HTTP ${status}${isMeaningfulText(statusText) ? ` ${statusText.trim()}` : ''})` : '';
+  const idSuffix = requestId ? ` [ID: ${requestId}]` : '';
+
+  // Map Vercel platform errors (`{ error: { code, message } }`) directly to actionable Indonesian messages
+  if (
+    rawCode.includes('PAYLOAD_TOO_LARGE') ||
+    rawCode.includes('BODY_TOO_LARGE') ||
+    status === 413 ||
+    lowerMsg.includes('entity too large') ||
+    lowerMsg.includes('payload too large')
+  ) {
+    return {
+      message: `Ukuran foto terlalu besar untuk dikirim ke server hosting (maksimal 4 MB). Ambil ulang foto dengan resolusi standar lalu coba lagi.${idSuffix}`,
+      code: rawCode || 'PAYLOAD_TOO_LARGE',
+      requestId,
+      retryable: true,
+      needsReload: false
+    };
+  }
+
+  if (
+    rawCode.includes('FUNCTION_INVOCATION_TIMEOUT') ||
+    rawCode === 'AI_TIMEOUT' ||
+    rawCode === 'BODY_TIMEOUT' ||
+    status === 504 ||
+    lowerMsg.includes('invocation timeout') ||
+    lowerMsg.includes('timed out')
+  ) {
+    return {
+      message: `Koneksi AI gagal karena waktu proses server habis${statusSuffix}. Coba koreksi ulang dengan foto yang jelas dan koneksi stabil.${idSuffix}`,
+      code: rawCode || 'AI_TIMEOUT',
+      requestId,
+      retryable: true,
+      needsReload: false
+    };
+  }
+
+  if (
+    rawCode.includes('FUNCTION_INVOCATION_FAILED') ||
+    (nestedErr && (rawCode === '500' || status === 500) && lowerMsg.includes('server error has occurred'))
+  ) {
+    return {
+      message: `Server API koreksi di hosting mengalami error internal${statusSuffix}. Pastikan deploy Vercel terbaru sudah terpasang dan variabel GEMINI_API_KEY aktif, lalu coba lagi.${idSuffix}`,
+      code: rawCode || 'FUNCTION_INVOCATION_FAILED',
+      requestId,
+      retryable: true,
+      needsReload: false
+    };
+  }
+
+  if (rawCode === 'AI_CONFIG' || lowerMsg.includes('gemini_api_key')) {
+    return {
+      message:
+        rawExtracted && lowerMsg.includes('belum')
+          ? `${rawExtracted}${idSuffix}`
+          : `Konfigurasi API belum tersedia di server hosting (GEMINI_API_KEY belum terpasang di Environment Variables Vercel).${idSuffix}`,
+      code: 'AI_CONFIG',
+      requestId,
+      retryable: false,
+      needsReload: false
+    };
+  }
+
+  if (
+    rawCode === 'AI_AUTH' ||
+    status === 403 ||
+    lowerMsg.includes('api_key_invalid') ||
+    lowerMsg.includes('permission_denied')
+  ) {
+    return {
+      message:
+        isMeaningfulText(obj?.error) && lowerMsg.includes('ditolak')
+          ? `${obj.error.trim()}${idSuffix}`
+          : `Konfigurasi API ditolak atau API Key tidak valid${statusSuffix}. Periksa GEMINI_API_KEY pada pengaturan hosting.${idSuffix}`,
+      code: rawCode || 'AI_AUTH',
+      requestId,
+      retryable: false,
+      needsReload: false
+    };
+  }
+
+  if (rawCode === 'AI_MODEL_NOT_FOUND' || (rawCode === 'NOT_FOUND' && lowerMsg.includes('model'))) {
+    return {
+      message: `Model AI yang diminta tidak tersedia pada konfigurasi API hosting ini. Pastikan deploy terbaru aktif.${idSuffix}`,
+      code: 'AI_MODEL_NOT_FOUND',
+      requestId,
+      retryable: false,
+      needsReload: false
+    };
+  }
+
+  if (status === 404 || rawCode === 'NOT_FOUND') {
+    return {
+      message: `Endpoint API koreksi foto tidak ditemukan di alamat hosting ini${statusSuffix}. Pastikan folder API ikut ter-deploy di Vercel.${idSuffix}`,
+      code: rawCode || 'NOT_FOUND',
+      requestId,
+      retryable: false,
+      needsReload: false
+    };
+  }
+
+  if (rawCode === 'AI_QUOTA' || status === 429 || lowerMsg.includes('quota') || lowerMsg.includes('resource_exhausted')) {
+    return {
+      message: `Kuota permintaan AI sementara penuh${statusSuffix}. Tunggu beberapa detik lalu ketuk Coba Koreksi Ulang.${idSuffix}`,
+      code: rawCode || 'AI_QUOTA',
+      requestId,
+      retryable: true,
+      needsReload: false
+    };
+  }
+
+  if (rawCode === 'AI_OVERLOADED' || status === 503 || status === 502) {
+    return {
+      message: `Koneksi AI gagal sementara karena server sedang sibuk${statusSuffix}. Tunggu beberapa detik lalu ketuk Coba Koreksi Ulang.${idSuffix}`,
+      code: rawCode || 'AI_OVERLOADED',
+      requestId,
+      retryable: true,
+      needsReload: false
+    };
+  }
+
+  if (rawCode === 'PARSE_FAILED' || rawCode === 'INVALID_STRUCTURE' || rawCode === 'AI_BLOCKED') {
+    return {
+      message: isMeaningfulText(rawExtracted)
+        ? `${rawExtracted}${idSuffix}`
+        : `Respons AI tidak dapat dibaca. Silakan coba koreksi ulang atau unggah ulang foto yang lebih jelas.${idSuffix}`,
+      code: rawCode,
+      requestId,
+      retryable: true,
+      needsReload: false
+    };
+  }
+
+  // Our own clean Indonesian backend error string or any other readable error message
+  if (isMeaningfulText(rawExtracted)) {
+    const alreadyHasId = requestId && rawExtracted.includes(requestId);
+    const isGenericEnglish = /^a server error has occurred$/i.test(rawExtracted.trim());
+    const base = isGenericEnglish
+      ? `Terjadi kesalahan pada server hosting${statusSuffix}. Periksa log Vercel dan pastikan GEMINI_API_KEY aktif.`
+      : rawExtracted;
+    return {
+      message: `${base}${alreadyHasId ? '' : idSuffix}`,
+      code: rawCode || (status ? `HTTP_${status}` : 'API_ERROR'),
+      requestId,
+      retryable: obj?.retryable !== false && status !== 400 && status !== 403 && status !== 404,
+      needsReload: status === 401
+    };
+  }
+
+  return {
+    message: `Gagal memproses koreksi foto${statusSuffix}. Silakan ketuk Coba Koreksi Ulang.${idSuffix}`,
+    code: rawCode || (status ? `HTTP_${status}` : 'UNKNOWN_ERROR'),
+    requestId,
+    retryable: obj?.retryable !== false,
+    needsReload: false
+  };
 }

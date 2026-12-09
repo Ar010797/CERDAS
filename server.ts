@@ -50,8 +50,9 @@ async function startServer() {
 
   // Health check endpoint for platform monitoring
   app.get(["/api/health", "/health"], (req, res) => {
+    const apiKeyConfigured = Boolean(String(process.env.GEMINI_API_KEY || "").trim());
     res.setHeader("Cache-Control", "no-store");
-    res.json({ status: "ok", graderReady: true });
+    res.json({ status: "ok", graderReady: apiKeyConfigured, apiKeyConfigured });
   });
 
   // Initialize Gemini Client
@@ -2256,8 +2257,13 @@ Jika hari tidak tertera per baris melainkan kolom per hari (tabel matriks), urai
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
 
+    const requestId = `og_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const startedAt = Date.now();
+    res.setHeader("X-Request-Id", requestId);
+
     let fileBuffer: Buffer | null = null;
     let mimeType = "image/jpeg";
+    const transport = req.file ? "multipart" : "json";
 
     if (req.file) {
       fileBuffer = req.file.buffer;
@@ -2268,7 +2274,20 @@ Jika hari tidak tertera per baris melainkan kolom per hari (tabel matriks), urai
       mimeType = extracted.mimeType;
     }
 
+    console.info(
+      JSON.stringify({
+        tag: "OfflineGraderExpress",
+        requestId,
+        stage: "receive_request",
+        transport,
+        imageBytes: fileBuffer ? fileBuffer.length : 0,
+        mimeType,
+        apiKeyConfigured: Boolean(String(process.env.GEMINI_API_KEY || "").trim())
+      })
+    );
+
     const outcome = await runOfflinePhotoGrading({
+      requestId,
       fileBuffer,
       mimeType,
       rawAnswerKey: req.body?.answerKey,
@@ -2283,8 +2302,20 @@ Jika hari tidak tertera per baris melainkan kolom per hari (tabel matriks), urai
       previousReadings: req.body?.previousReadings
     });
 
+    console.info(
+      JSON.stringify({
+        tag: "OfflineGraderExpress",
+        requestId,
+        stage: "response_ready",
+        httpStatus: outcome.httpStatus,
+        success: Boolean(outcome.payload?.success),
+        errorCode: outcome.payload?.errorCode || null,
+        durationMs: Date.now() - startedAt
+      })
+    );
+
     if (!res.headersSent) {
-      return res.status(outcome.httpStatus).json(outcome.payload);
+      return res.status(outcome.httpStatus).json({ ...outcome.payload, requestId });
     }
   });
 
