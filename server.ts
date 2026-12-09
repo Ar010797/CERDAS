@@ -2267,7 +2267,9 @@ Jika hari tidak tertera per baris melainkan kolom per hari (tabel matriks), urai
       assessmentDate: req.body?.assessmentDate,
       skipQualityCheck: req.body?.skipQualityCheck,
       sheetFirstNumber: req.body?.sheetFirstNumber,
-      sheetLastNumber: req.body?.sheetLastNumber
+      sheetLastNumber: req.body?.sheetLastNumber,
+      recheckMode: req.body?.recheckMode,
+      previousReadings: req.body?.previousReadings
     });
 
     if (!res.headersSent) {

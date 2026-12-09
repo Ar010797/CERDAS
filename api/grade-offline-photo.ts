@@ -150,7 +150,9 @@ export default async function handler(req: IncomingMessage & { body?: any; file?
       assessmentDate: body?.assessmentDate,
       skipQualityCheck: body?.skipQualityCheck,
       sheetFirstNumber: body?.sheetFirstNumber,
-      sheetLastNumber: body?.sheetLastNumber
+      sheetLastNumber: body?.sheetLastNumber,
+      recheckMode: body?.recheckMode,
+      previousReadings: body?.previousReadings
     });
 
     sendJson(res, outcome.httpStatus, outcome.payload);

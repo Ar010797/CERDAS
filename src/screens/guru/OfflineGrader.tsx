@@ -17,12 +17,26 @@ import { db, storage } from '../../lib/firebase';
 import { useAuth } from '../../contexts/AuthContext';
 import { logActivity } from '../../lib/activity';
 import { ALL_AVAILABLE_CLASSES, getClassVariants, sortStudentsAlphabetically } from '../../lib/schoolClasses';
+import {
+  DisplayAnswerStatus,
+  RevisionLogEntry,
+  OfflineAssessmentMetaEntry,
+  buildAssessmentSlotKey,
+  isItemPendingVerification,
+  resolveDisplayAnswerStatus,
+  computeGraderSummaryTotals,
+  upsertSubjectGradeNoDuplicate,
+  buildRevisionDiff,
+  formatGraderScoreId,
+  roundScoreMax2
+} from '../../lib/offlineGraderUtils';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
   Camera,
   Upload,
   RotateCw,
+  RefreshCw,
   CheckCircle2,
   XCircle,
   AlertCircle,
@@ -41,6 +55,10 @@ import {
   ClipboardCheck,
   ShieldCheck,
   Eye,
+  Edit3,
+  History,
+  SlidersHorizontal,
+  Filter,
   Calendar,
   UserCheck,
   Lock,
@@ -79,7 +97,14 @@ interface SavedAnswerKey {
 
 type AssessmentCategory = 'tugas' | 'ulanganHarian' | 'pts' | 'pas';
 type DetectionStatus = 'clear' | 'corrected' | 'multiple_answers' | 'unclear' | 'empty';
-type QualityStatus = 'good' | 'blurry' | 'cropped' | 'too_dark' | 'tilted';
+type QualityStatus =
+  | 'good'
+  | 'blurry'
+  | 'cropped'
+  | 'too_dark'
+  | 'tilted'
+  | 'folded'
+  | 'obstructed';
 
 interface BoundingBox {
   ymin: number;
@@ -90,17 +115,29 @@ interface BoundingBox {
 
 interface GradedItem {
   number: number;
+  printedNumber?: number | null;
+  numberMismatch?: boolean;
   type: 'multiple_choice' | 'essay';
   correctAnswer: string;
   maxPoints: number;
   rawMarksObserved: string;
+  activeMarks?: string[];
+  cancelledMarks?: string[];
+  markType?: string;
+  initialDetectedAnswer?: string;
   detectedAnswer: string;
   detectionStatus: DetectionStatus;
+  manualStatusOverride?: DisplayAnswerStatus | '';
   needsVerification: boolean;
   verifiedByTeacher: boolean;
   isCorrect: boolean;
   earnedPoints: number;
   confidence: 'high' | 'medium' | 'low';
+  confidencePercent?: number;
+  rechecked?: boolean;
+  recheckDisagreed?: boolean;
+  recheckNote?: string;
+  shiftWarning?: string;
   feedback: string;
   bbox?: BoundingBox;
   evidenceCropUrl?: string;
@@ -112,14 +149,20 @@ interface GradingResult {
   qualityIssues: string[];
   qualityFeedback: string;
   overallNotes: string;
+  layoutColumns?: number;
   totalQuestions: number;
   correctCount: number;
   wrongCount: number;
   unansweredCount: number;
+  doubleCount?: number;
+  cancelledCount?: number;
   verificationRequiredCount: number;
   totalEarnedPoints: number;
   totalMaxPoints: number;
+  computedScoreScale100?: number;
   scoreScale100: number;
+  usesEqualWeights?: boolean;
+  manualScoreOverridden?: boolean;
   items: GradedItem[];
 }
 
@@ -131,6 +174,7 @@ interface PhotoRejection {
 
 interface OfflineHistoryRecord {
   id: string;
+  slotKey?: string;
   keyId?: string;
   title: string;
   classId: string;
@@ -142,22 +186,38 @@ interface OfflineHistoryRecord {
   studentAbsen?: string;
   studentSource?: 'daftar_kelas' | 'input_manual';
   scoreScale100: number;
+  computedScoreScale100?: number;
+  manualScoreOverridden?: boolean;
   totalEarnedPoints: number;
   totalMaxPoints: number;
   correctCount: number;
   wrongCount: number;
   unansweredCount: number;
+  doubleCount?: number;
+  cancelledCount?: number;
+  layoutColumns?: number;
   totalQuestions: number;
   qualityStatus?: QualityStatus;
   originalPhotoUrl?: string;
   items: GradedItem[];
+  revisionHistory?: RevisionLogEntry[];
   verifiedBy?: string;
   approvedAtIso?: string;
   gradedBy: string;
   gradedAtIso: string;
+  updatedAtIso?: string;
 }
 
 const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E'] as const;
+
+const MANUAL_STATUS_OPTIONS: DisplayAnswerStatus[] = [
+  'BENAR',
+  'SALAH',
+  'KOSONG',
+  'GANDA',
+  'DIBATALKAN',
+  'PERLU VERIFIKASI'
+];
 
 const CATEGORY_OPTIONS: { value: AssessmentCategory; shortLabel: string; label: string; targetDesc: string }[] = [
   { value: 'tugas', shortLabel: 'Tugas', label: 'Tugas', targetDesc: 'Masuk ke kolom Nilai Tugas' },
@@ -178,7 +238,9 @@ const QUALITY_LABELS: Record<QualityStatus, string> = {
   blurry: 'Foto Buram / Tidak Fokus',
   cropped: 'Lembar Jawaban Terpotong',
   too_dark: 'Pencahayaan Terlalu Gelap',
-  tilted: 'Sudut Foto Terlalu Miring'
+  tilted: 'Sudut Foto Terlalu Miring',
+  folded: 'Kertas Terlipat / Kusut',
+  obstructed: 'Terhalang Bayangan / Benda'
 };
 
 function getTodayDateString(): string {
@@ -264,6 +326,204 @@ async function generateOrientedImageData(
             resolve({ blob, dataUrl, width: outW, height: outH });
           } else {
             resolve({ blob: file, dataUrl, width: outW, height: outH });
+          }
+        },
+        'image/jpeg',
+        quality
+      );
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('Gagal memuat gambar'));
+    };
+    img.src = url;
+  });
+}
+
+/**
+ * Single-pass non-destructive image analyzer + gentle contrast/brightness optimizer.
+ * Keeps original image untouched for evidence crops & archiving; produces an enhanced
+ * AI copy ONLY when lighting/contrast is dim or flat (never binarizes faint marks!).
+ */
+async function prepareAiImageSinglePass(
+  file: File,
+  deg: number,
+  enableGentleEnhance: boolean,
+  maxWidth = 1280,
+  quality = 0.84
+): Promise<{
+  originalBlob: Blob;
+  originalDataUrl: string;
+  aiBlob: Blob;
+  aiDataUrl: string;
+  enhanced: boolean;
+  width: number;
+  height: number;
+  avgLuma: number;
+  contrastStd: number;
+}> {
+  const normalizedDeg = ((deg % 360) + 360) % 360;
+
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      const swap = normalizedDeg === 90 || normalizedDeg === 270;
+      const rawW = swap ? img.height : img.width;
+      const rawH = swap ? img.width : img.height;
+      const scale = rawW > maxWidth ? maxWidth / rawW : 1;
+      const outW = Math.max(1, Math.round(rawW * scale));
+      const outH = Math.max(1, Math.round(rawH * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = outW;
+      canvas.height = outH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        URL.revokeObjectURL(url);
+        reject(new Error('Canvas context unavailable'));
+        return;
+      }
+
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, outW, outH);
+      ctx.translate(outW / 2, outH / 2);
+      ctx.rotate((normalizedDeg * Math.PI) / 180);
+      ctx.scale(scale, scale);
+      ctx.drawImage(img, -img.width / 2, -img.height / 2);
+      URL.revokeObjectURL(url);
+
+      // Fast luminance & contrast sample on tiny 160px thumbnail (<2ms)
+      let avgLuma = 180;
+      let contrastStd = 55;
+      let lowP = 20;
+      let highP = 240;
+      try {
+        const sw = Math.min(160, outW);
+        const sh = Math.max(1, Math.round((outH / outW) * sw));
+        const sampleCanvas = document.createElement('canvas');
+        sampleCanvas.width = sw;
+        sampleCanvas.height = sh;
+        const sctx = sampleCanvas.getContext('2d');
+        if (sctx) {
+          sctx.drawImage(canvas, 0, 0, sw, sh);
+          const pixels = sctx.getImageData(0, 0, sw, sh).data;
+          const hist = new Uint32Array(256);
+          const total = sw * sh;
+          let sum = 0;
+          let sumSq = 0;
+          for (let i = 0; i < pixels.length; i += 4) {
+            const y = Math.round(0.299 * pixels[i] + 0.587 * pixels[i + 1] + 0.114 * pixels[i + 2]);
+            hist[y]++;
+            sum += y;
+            sumSq += y * y;
+          }
+          avgLuma = sum / Math.max(1, total);
+          contrastStd = Math.sqrt(Math.max(0, sumSq / Math.max(1, total) - avgLuma * avgLuma));
+
+          // 2nd & 98th percentile for safe gentle contrast stretch
+          const lowTarget = Math.floor(total * 0.02);
+          const highTarget = Math.floor(total * 0.98);
+          let acc = 0;
+          for (let b = 0; b < 256; b++) {
+            acc += hist[b];
+            if (acc >= lowTarget) {
+              lowP = b;
+              break;
+            }
+          }
+          acc = 0;
+          for (let b = 0; b < 256; b++) {
+            acc += hist[b];
+            if (acc >= highTarget) {
+              highP = b;
+              break;
+            }
+          }
+        }
+      } catch {
+        // Ignore sampling errors
+      }
+
+      const originalDataUrl = canvas.toDataURL('image/jpeg', quality);
+      canvas.toBlob(
+        (origBlobRaw) => {
+          const originalBlob = origBlobRaw || file;
+          const span = highP - lowP;
+          const needsGentleBoost =
+            enableGentleEnhance &&
+            avgLuma >= 24 &&
+            span >= 28 &&
+            (avgLuma < 170 || contrastStd < 52 || highP < 218 || lowP > 42);
+
+          if (!needsGentleBoost) {
+            resolve({
+              originalBlob,
+              originalDataUrl,
+              aiBlob: originalBlob,
+              aiDataUrl: originalDataUrl,
+              enhanced: false,
+              width: outW,
+              height: outH,
+              avgLuma,
+              contrastStd
+            });
+            return;
+          }
+
+          // Gentle non-destructive linear stretch blended 65% with original (preserves faint pencil X & ink hierarchy!)
+          try {
+            const enhCanvas = document.createElement('canvas');
+            enhCanvas.width = outW;
+            enhCanvas.height = outH;
+            const ectx = enhCanvas.getContext('2d');
+            if (!ectx) throw new Error('no ctx');
+            ectx.drawImage(canvas, 0, 0);
+            const imgData = ectx.getImageData(0, 0, outW, outH);
+            const d = imgData.data;
+            const blend = 0.62;
+            const invSpan = 242 / Math.max(30, span);
+            const lut = new Uint8ClampedArray(256);
+            for (let v = 0; v < 256; v++) {
+              const stretched = Math.min(255, Math.max(0, (v - lowP) * invSpan + 8));
+              lut[v] = Math.round(v * (1 - blend) + stretched * blend);
+            }
+            for (let i = 0; i < d.length; i += 4) {
+              d[i] = lut[d[i]];
+              d[i + 1] = lut[d[i + 1]];
+              d[i + 2] = lut[d[i + 2]];
+            }
+            ectx.putImageData(imgData, 0, 0);
+            const aiDataUrl = enhCanvas.toDataURL('image/jpeg', quality);
+            enhCanvas.toBlob(
+              (enhBlob) => {
+                resolve({
+                  originalBlob,
+                  originalDataUrl,
+                  aiBlob: enhBlob || originalBlob,
+                  aiDataUrl,
+                  enhanced: Boolean(enhBlob),
+                  width: outW,
+                  height: outH,
+                  avgLuma,
+                  contrastStd
+                });
+              },
+              'image/jpeg',
+              quality
+            );
+          } catch {
+            resolve({
+              originalBlob,
+              originalDataUrl,
+              aiBlob: originalBlob,
+              aiDataUrl: originalDataUrl,
+              enhanced: false,
+              width: outW,
+              height: outH,
+              avgLuma,
+              contrastStd
+            });
           }
         },
         'image/jpeg',
@@ -419,13 +679,23 @@ export default function OfflineGrader() {
   const [previewUrl, setPreviewUrl] = useState<string>('');
   const [orientedPhotoDataUrl, setOrientedPhotoDataUrl] = useState<string>('');
   const [rotationDeg, setRotationDeg] = useState<number>(0);
+  const [enhanceForAi, setEnhanceForAi] = useState<boolean>(true);
+  const [lastImageEnhanced, setLastImageEnhanced] = useState<boolean>(false);
   const [photoRejection, setPhotoRejection] = useState<PhotoRejection | null>(null);
 
   // Step 4: Hasil Koreksi, Bukti Potongan Foto & Verifikasi
   const [isGrading, setIsGrading] = useState<boolean>(false);
   const [gradingProgress, setGradingProgress] = useState<string>('');
+  const [isRechecking, setIsRechecking] = useState<boolean>(false);
+  const [recheckStatusText, setRecheckStatusText] = useState<string>('');
+  const [recheckingNumber, setRecheckingNumber] = useState<number | null>(null);
   const [gradingError, setGradingError] = useState<{ message: string; needsReload?: boolean } | null>(null);
   const [gradingResult, setGradingResult] = useState<GradingResult | null>(null);
+  const [resultFilter, setResultFilter] = useState<'all' | 'verify' | 'double' | 'cancelled' | 'wrong' | 'empty'>('all');
+  const [manualScoreOverride, setManualScoreOverride] = useState<string>('');
+  const [editingScoreInline, setEditingScoreInline] = useState<boolean>(false);
+  const [editingHistoryId, setEditingHistoryId] = useState<string>('');
+  const [editingOriginalPhotoUrl, setEditingOriginalPhotoUrl] = useState<string>('');
   const [teacherApprovedFinal, setTeacherApprovedFinal] = useState<boolean>(false);
   const [savingGrade, setSavingGrade] = useState<boolean>(false);
 
@@ -437,6 +707,27 @@ export default function OfflineGrader() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const resultsSectionRef = useRef<HTMLDivElement | null>(null);
+  const activeRunIdRef = useRef<number>(0);
+  const aiImageCacheRef = useRef<{
+    cacheKey: string;
+    originalBlob: Blob;
+    originalDataUrl: string;
+    aiBlob: Blob;
+    aiDataUrl: string;
+    enhanced: boolean;
+    mimeType: string;
+    fileName: string;
+    width: number;
+    height: number;
+    avgLuma: number;
+  } | null>(null);
+  const lastSavedSnapshotRef = useRef<{
+    historyId: string;
+    scoreScale100: number;
+    items: GradedItem[];
+    revisionHistory: RevisionLogEntry[];
+  } | null>(null);
 
   const showToast = (message: string, type: 'success' | 'error' = 'success') => {
     setToast({ message, type });
@@ -987,14 +1278,26 @@ export default function OfflineGrader() {
       return;
     }
     if (previewUrl) URL.revokeObjectURL(previewUrl);
+    activeRunIdRef.current += 1;
     setSelectedFile(file);
     setPreviewUrl(URL.createObjectURL(file));
     setOrientedPhotoDataUrl('');
+    setLastImageEnhanced(false);
     setRotationDeg(0);
     setGradingResult(null);
+    setIsRechecking(false);
+    setRecheckStatusText('');
+    setRecheckingNumber(null);
+    setResultFilter('all');
+    setManualScoreOverride('');
+    setEditingScoreInline(false);
+    setEditingHistoryId('');
+    setEditingOriginalPhotoUrl('');
+    lastSavedSnapshotRef.current = null;
     setPhotoRejection(null);
     setGradingError(null);
     setTeacherApprovedFinal(false);
+    setGradeJustSavedForStudent('');
     e.target.value = '';
   };
 
@@ -1011,14 +1314,14 @@ export default function OfflineGrader() {
     const essays = items.filter((it) => it.type === 'essay');
     const batches: AnswerKeyItem[][] = [];
 
-    // 20 PG per batch (2 standard 10-row OMR columns): 1–20 soal = 1 request, 40 soal = 2 request saja (2x-4x lebih cepat!)
-    const MCQ_BATCH_SIZE = 20;
+    // 1x pembacaan utama untuk lembar pilihan ganda standar hingga 40 soal (jauh lebih cepat & anti-geser kolom!)
+    const MCQ_BATCH_SIZE = 40;
     const ESSAY_BATCH_SIZE = 8;
 
-    if (items.length <= 20 && essays.length === 0) {
+    if (items.length <= 40 && essays.length === 0) {
       return [items];
     }
-    if (items.length <= 14 && essays.length <= 3) {
+    if (items.length <= 18 && essays.length <= 4) {
       return [items];
     }
 
@@ -1057,6 +1360,9 @@ export default function OfflineGrader() {
     sheetFirstNumber: number;
     sheetLastNumber: number;
     batchLabel?: string;
+    recheckMode?: boolean;
+    previousReadings?: Array<{ number: number; detectedAnswer: string }>;
+    silentProgress?: boolean;
   }): Promise<any> => {
     const attempts: Array<{ mode: 'multipart' | 'json'; compact: boolean; retryDelayMs: number }> = [
       { mode: 'multipart', compact: false, retryDelayMs: 450 },
@@ -1076,13 +1382,15 @@ export default function OfflineGrader() {
     let sawAuthHtml = 0;
     let sawStaticSpaHtml = 0;
 
+    const timeoutMs = params.batchItems.length > 25 ? 68000 : 54000;
+
     for (let idx = 0; idx < attempts.length; idx++) {
       const attempt = attempts[idx];
       const useMultipart = attempt.mode === 'multipart' || (multipartAccepted && !attempt.compact);
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 56000);
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-      if (idx > 0 && params.batchLabel) {
+      if (idx > 0 && params.batchLabel && !params.silentProgress) {
         setGradingProgress(
           `${params.batchLabel} — mencoba ulang otomatis (${idx + 1}/${attempts.length})...`
         );
@@ -1103,6 +1411,12 @@ export default function OfflineGrader() {
           formData.append('skipQualityCheck', String(params.skipQualityCheck));
           formData.append('sheetFirstNumber', String(params.sheetFirstNumber));
           formData.append('sheetLastNumber', String(params.sheetLastNumber));
+          if (params.recheckMode) {
+            formData.append('recheckMode', 'true');
+            if (params.previousReadings && params.previousReadings.length > 0) {
+              formData.append('previousReadings', JSON.stringify(params.previousReadings));
+            }
+          }
 
           res = await fetch(endpointUrl, {
             method: 'POST',
@@ -1138,7 +1452,13 @@ export default function OfflineGrader() {
               title: examTitle.trim(),
               skipQualityCheck: params.skipQualityCheck,
               sheetFirstNumber: params.sheetFirstNumber,
-              sheetLastNumber: params.sheetLastNumber
+              sheetLastNumber: params.sheetLastNumber,
+              ...(params.recheckMode
+                ? {
+                    recheckMode: true,
+                    previousReadings: params.previousReadings || []
+                  }
+                : {})
             }),
             signal: controller.signal
           });
@@ -1362,6 +1682,233 @@ export default function OfflineGrader() {
     throw Object.assign(new Error(lastErrorMessage), { needsReload: lastNeedsReload, handled: true });
   };
 
+  const parseScoreOverride = (raw: string): number | null => {
+    const clean = String(raw || '').trim().replace(',', '.');
+    if (!clean) return null;
+    const parsed = Number(clean);
+    if (!Number.isFinite(parsed)) return null;
+    return roundScoreMax2(Math.min(100, Math.max(0, parsed)));
+  };
+
+  // Recalculate totals whenever AI merges or teacher edits/verifies answers
+  const recalculateResultTotals = (
+    items: GradedItem[],
+    prev: GradingResult,
+    overrideRaw: string = manualScoreOverride
+  ): GradingResult => {
+    const overrideNum = parseScoreOverride(overrideRaw);
+    const totals = computeGraderSummaryTotals(items, overrideNum);
+    return {
+      ...prev,
+      items,
+      totalQuestions: totals.totalQuestions,
+      correctCount: totals.correctCount,
+      wrongCount: totals.wrongCount,
+      unansweredCount: totals.unansweredCount,
+      doubleCount: totals.doubleCount,
+      cancelledCount: totals.cancelledCount,
+      verificationRequiredCount: totals.verificationRequiredCount,
+      totalEarnedPoints: totals.totalEarnedPoints,
+      totalMaxPoints: totals.totalMaxPoints,
+      computedScoreScale100: totals.computedScoreScale100,
+      scoreScale100: totals.scoreScale100,
+      usesEqualWeights: totals.usesEqualWeights,
+      manualScoreOverridden: overrideNum !== null
+    };
+  };
+
+  // Targeted Pass-2 recheck ONLY on ambiguous/flagged items (never re-scans clear rows!)
+  const handleRecheckItems = async (
+    targetNumbers: number[],
+    options?: {
+      isBackground?: boolean;
+      runId?: number;
+      baseItems?: GradedItem[];
+      forceOverwriteVerified?: boolean;
+      singleRowNumber?: number;
+    }
+  ) => {
+    const uniqueNums = Array.from(new Set(targetNumbers.filter((n) => Number.isFinite(n)))).sort(
+      (a, b) => a - b
+    );
+    if (uniqueNums.length === 0) return;
+
+    const cachedMedia = aiImageCacheRef.current;
+    if (!cachedMedia && !selectedFile) {
+      if (!options?.isBackground) {
+        showToast('Unggah ulang foto lembar jawaban untuk menjalankan cek ulang AI.', 'error');
+      }
+      return;
+    }
+
+    const expectedRunId = options?.runId ?? activeRunIdRef.current;
+    const sourceItems = options?.baseItems || gradingResult?.items || [];
+    const batchItems: AnswerKeyItem[] = uniqueNums.map((num) => {
+      const fromKey = answerKey.find((k) => Number(k.number) === num);
+      if (fromKey) return fromKey;
+      const fromRes = sourceItems.find((it) => Number(it.number) === num);
+      return {
+        number: num,
+        type: fromRes?.type || 'multiple_choice',
+        correctAnswer: fromRes?.correctAnswer || 'A',
+        points: fromRes?.maxPoints || 1
+      };
+    });
+
+    const previousReadings = uniqueNums.map((num) => {
+      const found = sourceItems.find((it) => Number(it.number) === num);
+      return {
+        number: num,
+        detectedAnswer: found?.initialDetectedAnswer || found?.detectedAnswer || 'KOSONG'
+      };
+    });
+
+    const sortedKey = [...answerKey].sort((a, b) => a.number - b.number);
+    const sheetFirstNumber = sortedKey[0]?.number ?? 1;
+    const sheetLastNumber = sortedKey[sortedKey.length - 1]?.number ?? Math.max(sortedKey.length, uniqueNums[uniqueNums.length - 1] || 1);
+
+    setIsRechecking(true);
+    setRecheckingNumber(options?.singleRowNumber ?? null);
+    setRecheckStatusText(
+      uniqueNums.length === 1
+        ? `Memverifikasi ulang No. ${uniqueNums[0]}...`
+        : `Memverifikasi ulang ${uniqueNums.length} nomor meragukan (${uniqueNums.slice(0, 6).join(', ')}${uniqueNums.length > 6 ? '...' : ''})...`
+    );
+
+    try {
+      let uploadBlob = cachedMedia?.aiBlob || selectedFile!;
+      let aiDataUrl = cachedMedia?.aiDataUrl || '';
+      let originalDataUrl = cachedMedia?.originalDataUrl || orientedPhotoDataUrl || '';
+      let mimeType = cachedMedia?.mimeType || selectedFile?.type || 'image/jpeg';
+      let fileName = cachedMedia?.fileName || selectedFile?.name || 'lembar_jawaban.jpg';
+
+      if (!cachedMedia && selectedFile && selectedFile.type !== 'application/pdf') {
+        const prep = await prepareAiImageSinglePass(selectedFile, rotationDeg, enhanceForAi, 1280, 0.84);
+        uploadBlob = prep.aiBlob;
+        aiDataUrl = prep.aiDataUrl;
+        originalDataUrl = prep.originalDataUrl;
+        mimeType = 'image/jpeg';
+      }
+
+      const recheckData = await requestGradeBatch({
+        uploadBlob,
+        getCompactVariant: async () => {
+          if (!selectedFile || selectedFile.type === 'application/pdf') return null;
+          try {
+            const compact = await generateOrientedImageData(selectedFile, rotationDeg, 1024, 0.72);
+            return { blob: compact.blob, dataUrl: compact.dataUrl };
+          } catch {
+            return null;
+          }
+        },
+        fileName,
+        mimeType,
+        base64DataUrl: aiDataUrl,
+        batchItems,
+        skipQualityCheck: true,
+        sheetFirstNumber,
+        sheetLastNumber,
+        recheckMode: true,
+        previousReadings,
+        silentProgress: true
+      });
+
+      if (expectedRunId !== activeRunIdRef.current) return;
+
+      const recheckedItemsRaw: GradedItem[] = Array.isArray(recheckData?.result?.items)
+        ? recheckData.result.items
+        : [];
+      if (recheckedItemsRaw.length === 0) return;
+
+      const recheckedByNum = new Map<number, GradedItem>();
+      recheckedItemsRaw.forEach((it) => recheckedByNum.set(Number(it.number), it));
+
+      let cropsToCompute: GradedItem[] = [];
+      let disagreementCount = 0;
+      let resolvedCount = 0;
+
+      setGradingResult((prev) => {
+        if (!prev) return prev;
+        const mergedItems = prev.items.map((existing) => {
+          const fresh = recheckedByNum.get(Number(existing.number));
+          if (!fresh) return existing;
+          // Never overwrite manual decision made by teacher during background recheck
+          if (existing.verifiedByTeacher && !options?.forceOverwriteVerified) {
+            return existing;
+          }
+          if (fresh.recheckDisagreed) disagreementCount++;
+          else if (!fresh.needsVerification) resolvedCount++;
+          const merged: GradedItem = {
+            ...existing,
+            ...fresh,
+            evidenceCropUrl: existing.evidenceCropUrl || fresh.evidenceCropUrl,
+            bbox: fresh.bbox || existing.bbox,
+            manualStatusOverride: options?.forceOverwriteVerified ? '' : existing.manualStatusOverride,
+            verifiedByTeacher: false,
+            rechecked: true
+          };
+          if (!merged.evidenceCropUrl && merged.bbox) {
+            cropsToCompute.push(merged);
+          }
+          return merged;
+        });
+        return recalculateResultTotals(mergedItems, prev);
+      });
+
+      if (cropsToCompute.length > 0 && originalDataUrl) {
+        const withCrops = await cropEvidenceThumbnails(originalDataUrl, cropsToCompute);
+        const cropMap = new Map<number, string>();
+        withCrops.forEach((c) => {
+          if (c.evidenceCropUrl) cropMap.set(Number(c.number), c.evidenceCropUrl);
+        });
+        if (cropMap.size > 0 && expectedRunId === activeRunIdRef.current) {
+          setGradingResult((prev) => {
+            if (!prev) return prev;
+            return {
+              ...prev,
+              items: prev.items.map((it) =>
+                cropMap.has(Number(it.number))
+                  ? { ...it, evidenceCropUrl: cropMap.get(Number(it.number)) }
+                  : it
+              )
+            };
+          });
+        }
+      }
+
+      if (!options?.isBackground) {
+        if (disagreementCount > 0) {
+          showToast(
+            `Cek ulang selesai: ${disagreementCount} nomor berbeda antara 2 pembacaan dan tetap ditandai PERLU VERIFIKASI.`,
+            'error'
+          );
+        } else {
+          showToast(
+            `Cek ulang ${uniqueNums.length} nomor selesai${resolvedCount > 0 ? ` (${resolvedCount} terbaca konsisten)` : ''}.`,
+            'success'
+          );
+        }
+      } else if (disagreementCount > 0) {
+        showToast(
+          `Verifikasi ulang otomatis: ${disagreementCount} nomor menunjukkan hasil berbeda — wajib dicek guru.`,
+          'error'
+        );
+      }
+    } catch (err: any) {
+      if (!options?.isBackground) {
+        showToast(err?.message || 'Gagal menjalankan cek ulang nomor meragukan.', 'error');
+      } else {
+        console.warn('[OfflineGrader] Background recheck skipped:', err?.message || err);
+      }
+    } finally {
+      if (expectedRunId === activeRunIdRef.current) {
+        setIsRechecking(false);
+        setRecheckStatusText('');
+        setRecheckingNumber(null);
+      }
+    }
+  };
+
   const handleRunAutoGrade = async () => {
     if (!isReadyToUpload) {
       showToast(`Lengkapi terlebih dahulu: ${missingIdentityRequirements.join(', ')}.`, 'error');
@@ -1372,10 +1919,19 @@ export default function OfflineGrader() {
       return;
     }
 
+    const runId = activeRunIdRef.current + 1;
+    activeRunIdRef.current = runId;
+
     setIsGrading(true);
-    setGradingProgress('Menyiapkan foto lembar jawaban...');
+    setGradingProgress('Memeriksa kualitas & menyiapkan foto...');
     setGradingError(null);
     setGradingResult(null);
+    setIsRechecking(false);
+    setRecheckStatusText('');
+    setRecheckingNumber(null);
+    setResultFilter('all');
+    setManualScoreOverride('');
+    setEditingScoreInline(false);
     setPhotoRejection(null);
     setTeacherApprovedFinal(false);
     setGradeJustSavedForStudent('');
@@ -1387,8 +1943,10 @@ export default function OfflineGrader() {
 
     try {
       let uploadBlob: Blob = selectedFile;
-      let orientedDataUrl = '';
+      let aiDataUrl = '';
+      let originalDataUrl = '';
       let uploadMimeType = selectedFile.type || 'image/jpeg';
+      let wasEnhanced = false;
       let cachedCompact: { blob: Blob; dataUrl: string } | null | undefined;
 
       const isPdf =
@@ -1408,24 +1966,70 @@ export default function OfflineGrader() {
       };
 
       if (!isPdf) {
-        try {
-          // 1280px @ 0.82 JPEG: tajam untuk tabel OMR 4 kolom namun ringan & sangat cepat diunggah + diproses AI
-          let oriented = await generateOrientedImageData(selectedFile, rotationDeg, 1280, 0.82);
-          if (oriented.blob.size > 1.2 * 1024 * 1024) {
-            oriented = await generateOrientedImageData(selectedFile, rotationDeg, 1120, 0.76);
+        const cacheKey = `${selectedFile.name}_${selectedFile.size}_${selectedFile.lastModified}_${rotationDeg}_${enhanceForAi}`;
+        if (aiImageCacheRef.current && aiImageCacheRef.current.cacheKey === cacheKey) {
+          const hit = aiImageCacheRef.current;
+          uploadBlob = hit.aiBlob;
+          aiDataUrl = hit.aiDataUrl;
+          originalDataUrl = hit.originalDataUrl;
+          uploadMimeType = hit.mimeType;
+          wasEnhanced = hit.enhanced;
+          setOrientedPhotoDataUrl(originalDataUrl);
+          setLastImageEnhanced(wasEnhanced);
+        } else {
+          try {
+            // Single-pass orientation + instant brightness/size check + optional gentle contrast boost (original photo kept intact!)
+            let prep = await prepareAiImageSinglePass(selectedFile, rotationDeg, enhanceForAi, 1280, 0.84);
+            if (Math.min(prep.width, prep.height) < 240) {
+              setPhotoRejection({
+                qualityStatus: 'blurry',
+                qualityIssues: [`Resolusi foto terlalu kecil (${prep.width}×${prep.height} piksel).`],
+                qualityFeedback: 'Resolusi foto terlalu rendah untuk membaca nomor soal dan tanda silang (X). Ambil foto lebih dekat dan jelas.'
+              });
+              showToast('Foto terlalu kecil/buram. Silakan ambil foto ulang.', 'error');
+              return;
+            }
+            if (prep.avgLuma < 24) {
+              setPhotoRejection({
+                qualityStatus: 'too_dark',
+                qualityIssues: ['Foto hampir gelap total sehingga tanda jawaban tidak terlihat.'],
+                qualityFeedback: 'Pencahayaan terlalu gelap. Foto ulang lembar jawaban di tempat terang tanpa bayangan menutup kertas.'
+              });
+              showToast('Foto terlalu gelap. Silakan foto ulang di tempat lebih terang.', 'error');
+              return;
+            }
+            if (prep.aiBlob.size > 1.25 * 1024 * 1024) {
+              prep = await prepareAiImageSinglePass(selectedFile, rotationDeg, enhanceForAi, 1120, 0.76);
+            }
+            uploadBlob = prep.aiBlob;
+            aiDataUrl = prep.aiDataUrl;
+            originalDataUrl = prep.originalDataUrl;
+            uploadMimeType = 'image/jpeg';
+            wasEnhanced = prep.enhanced;
+            aiImageCacheRef.current = {
+              cacheKey,
+              originalBlob: prep.originalBlob,
+              originalDataUrl: prep.originalDataUrl,
+              aiBlob: prep.aiBlob,
+              aiDataUrl: prep.aiDataUrl,
+              enhanced: prep.enhanced,
+              mimeType: 'image/jpeg',
+              fileName: selectedFile.name || 'lembar_jawaban.jpg',
+              width: prep.width,
+              height: prep.height,
+              avgLuma: prep.avgLuma
+            };
+            setOrientedPhotoDataUrl(originalDataUrl);
+            setLastImageEnhanced(wasEnhanced);
+          } catch (imgErr) {
+            if (rotationDeg !== 0) {
+              throw new Error('Browser tidak dapat memutar format foto ini. Gunakan foto JPG/PNG.');
+            }
+            console.warn('Canvas orient fallback to original file:', imgErr);
+            uploadBlob = selectedFile;
+            aiDataUrl = '';
+            originalDataUrl = '';
           }
-          uploadBlob = oriented.blob;
-          orientedDataUrl = oriented.dataUrl;
-          uploadMimeType = 'image/jpeg';
-          setOrientedPhotoDataUrl(orientedDataUrl);
-        } catch (imgErr) {
-          // Fallback for HEIC / formats browser canvas cannot decode directly
-          if (rotationDeg !== 0) {
-            throw new Error('Browser tidak dapat memutar format foto ini. Gunakan foto JPG/PNG.');
-          }
-          console.warn('Canvas orient fallback to original file:', imgErr);
-          uploadBlob = selectedFile;
-          orientedDataUrl = '';
         }
       }
 
@@ -1437,15 +2041,16 @@ export default function OfflineGrader() {
       let mergedQualityStatus: QualityStatus = 'good';
       let mergedQualityIssues: string[] = [];
       let mergedQualityFeedback = 'Foto jelas, pencahayaan cukup, dan layak dikoreksi.';
+      let detectedLayoutColumns = 1;
       const mergedNotes: string[] = [];
 
-      // Batch 1: verify overall photo quality + grade first batch
+      // Batch 1: verify overall photo quality + grade main pass (up to 40 PG in 1 request!)
       const firstBatch = batches[0];
       const firstBatchStart = firstBatch[0]?.number ?? 1;
       const firstBatchEnd = firstBatch[firstBatch.length - 1]?.number ?? firstBatchStart;
       const firstBatchLabel =
         batches.length === 1
-          ? `Memeriksa & mengoreksi ${sortedKey.length} soal`
+          ? `Membaca nomor soal & tanda X (${sortedKey.length} soal)`
           : `Koreksi no. ${firstBatchStart}–${firstBatchEnd} (1/${batches.length})`;
       setGradingProgress(`${firstBatchLabel}...`);
 
@@ -1454,7 +2059,7 @@ export default function OfflineGrader() {
         getCompactVariant,
         fileName: selectedFile.name || 'lembar_jawaban.jpg',
         mimeType: uploadMimeType,
-        base64DataUrl: orientedDataUrl,
+        base64DataUrl: aiDataUrl,
         batchItems: firstBatch,
         skipQualityCheck: false,
         sheetFirstNumber,
@@ -1462,13 +2067,15 @@ export default function OfflineGrader() {
         batchLabel: firstBatchLabel
       });
 
+      if (runId !== activeRunIdRef.current) return;
+
       if (firstData.photoRejected) {
         setPhotoRejection({
           qualityStatus: firstData.qualityStatus || 'blurry',
           qualityIssues: Array.isArray(firstData.qualityIssues) ? firstData.qualityIssues : [],
           qualityFeedback: firstData.qualityFeedback || 'Foto kurang jelas. Silakan foto ulang.'
         });
-        showToast('Foto ditolak sistem karena tidak layak dibaca. Silakan ambil foto ulang.', 'error');
+        showToast('Foto ditolak karena kurang layak dibaca. Silakan ambil foto ulang.', 'error');
         return;
       }
 
@@ -1479,122 +2086,113 @@ export default function OfflineGrader() {
       mergedQualityStatus = firstRes.qualityStatus || 'good';
       mergedQualityIssues = Array.isArray(firstRes.qualityIssues) ? firstRes.qualityIssues : [];
       mergedQualityFeedback = firstRes.qualityFeedback || mergedQualityFeedback;
+      if (typeof firstRes.layoutColumns === 'number' && firstRes.layoutColumns >= 1) {
+        detectedLayoutColumns = firstRes.layoutColumns;
+      }
       if (firstRes.overallNotes) mergedNotes.push(firstRes.overallNotes);
       allItems.push(...firstRes.items);
 
-      // Process remaining batches sequentially (with 20-item batches, 40 PG = just 1 extra call)
-      // to stay fast while preventing burst 429 rate-limit errors on free-tier keys.
+      // Process remaining batches only for sheets > 40 PG or mixed essay sheets
       const remainingBatches = batches.slice(1);
       if (remainingBatches.length > 0) {
-        let completedRemaining = 0;
-        const CONCURRENCY = 1;
-        let cursor = 0;
+        for (let idx = 0; idx < remainingBatches.length; idx++) {
+          if (idx > 0) await new Promise((r) => setTimeout(r, 250));
+          const batch = remainingBatches[idx];
+          const bStart = batch[0]?.number ?? 1;
+          const bEnd = batch[batch.length - 1]?.number ?? bStart;
+          const stepNumber = idx + 2;
+          const batchLabel = `Mengoreksi no. ${bStart}–${bEnd} (${stepNumber}/${batches.length})`;
+          setGradingProgress(`${batchLabel}...`);
 
-        const runWorker = async () => {
-          while (cursor < remainingBatches.length) {
-            const idx = cursor++;
-            if (idx > 0) {
-              await new Promise((r) => setTimeout(r, 300));
-            }
-            const batch = remainingBatches[idx];
-            const bStart = batch[0]?.number ?? 1;
-            const bEnd = batch[batch.length - 1]?.number ?? bStart;
-            const stepNumber = idx + 2;
-            const batchLabel = `Mengoreksi no. ${bStart}–${bEnd} (${stepNumber}/${batches.length})`;
-            setGradingProgress(`${batchLabel}...`);
-
-            const data = await requestGradeBatch({
-              uploadBlob,
-              getCompactVariant,
-              fileName: selectedFile.name || 'lembar_jawaban.jpg',
-              mimeType: uploadMimeType,
-              base64DataUrl: orientedDataUrl,
-              batchItems: batch,
-              skipQualityCheck: true,
-              sheetFirstNumber,
-              sheetLastNumber,
-              batchLabel: `Koreksi no. ${bStart}–${bEnd}`
-            });
-            const batchRes = data.result as GradingResult;
-            if (!batchRes || !Array.isArray(batchRes.items)) {
-              throw new Error(`Hasil koreksi untuk no. ${bStart}–${bEnd} tidak lengkap. Silakan coba lagi.`);
-            }
-            if (batchRes.overallNotes) mergedNotes.push(batchRes.overallNotes);
-            allItems.push(...batchRes.items);
-            completedRemaining++;
-            if (completedRemaining < remainingBatches.length) {
-              setGradingProgress(
-                `Selesai ${completedRemaining + 1}/${batches.length} bagian...`
-              );
-            }
+          const data = await requestGradeBatch({
+            uploadBlob,
+            getCompactVariant,
+            fileName: selectedFile.name || 'lembar_jawaban.jpg',
+            mimeType: uploadMimeType,
+            base64DataUrl: aiDataUrl,
+            batchItems: batch,
+            skipQualityCheck: true,
+            sheetFirstNumber,
+            sheetLastNumber,
+            batchLabel: `Koreksi no. ${bStart}–${bEnd}`
+          });
+          if (runId !== activeRunIdRef.current) return;
+          const batchRes = data.result as GradingResult;
+          if (!batchRes || !Array.isArray(batchRes.items)) {
+            throw new Error(`Hasil koreksi untuk no. ${bStart}–${bEnd} tidak lengkap. Silakan coba lagi.`);
           }
-        };
-
-        await Promise.all(Array.from({ length: CONCURRENCY }, () => runWorker()));
+          if (batchRes.overallNotes) mergedNotes.push(batchRes.overallNotes);
+          allItems.push(...batchRes.items);
+        }
       }
 
       // Restore original order by question number
       allItems.sort((a, b) => a.number - b.number);
 
-      setGradingProgress('Menyiapkan potongan foto bukti per nomor...');
-      const itemsWithEvidence = orientedDataUrl
-        ? await cropEvidenceThumbnails(orientedDataUrl, allItems)
+      // Crop thumbnails ALWAYS from untouched ORIGINAL oriented photo
+      setGradingProgress('Menyiapkan potongan foto bukti asli...');
+      const itemsWithEvidence = originalDataUrl
+        ? await cropEvidenceThumbnails(originalDataUrl, allItems)
         : allItems;
 
-      // Recalculate authoritative combined totals
-      let correctCount = 0;
-      let wrongCount = 0;
-      let unansweredCount = 0;
-      let totalEarnedPoints = 0;
-      let totalMaxPoints = 0;
-      let verificationRequiredCount = 0;
-
-      itemsWithEvidence.forEach((it) => {
-        totalMaxPoints += Number(it.maxPoints) || 0;
-        totalEarnedPoints += Number(it.earnedPoints) || 0;
-        const ans = String(it.detectedAnswer || '').trim().toUpperCase();
-        if (it.needsVerification && !it.verifiedByTeacher) {
-          verificationRequiredCount++;
-        }
-        if (!ans || ans === 'KOSONG') {
-          unansweredCount++;
-        } else if (it.isCorrect) {
-          correctCount++;
-        } else {
-          wrongCount++;
-        }
-      });
-
-      const scoreScale100 =
-        totalMaxPoints > 0 ? Math.round((totalEarnedPoints / totalMaxPoints) * 100) : 0;
-
+      const totals = computeGraderSummaryTotals(itemsWithEvidence, null);
       const combinedResult: GradingResult = {
         isPhotoAcceptable: true,
         qualityStatus: mergedQualityStatus,
         qualityIssues: mergedQualityIssues,
         qualityFeedback: mergedQualityFeedback,
         overallNotes: Array.from(new Set(mergedNotes)).join(' '),
-        totalQuestions: itemsWithEvidence.length,
-        correctCount,
-        wrongCount,
-        unansweredCount,
-        verificationRequiredCount,
-        totalEarnedPoints: Math.round(totalEarnedPoints * 10) / 10,
-        totalMaxPoints: Math.round(totalMaxPoints * 10) / 10,
-        scoreScale100,
+        layoutColumns: detectedLayoutColumns,
+        totalQuestions: totals.totalQuestions,
+        correctCount: totals.correctCount,
+        wrongCount: totals.wrongCount,
+        unansweredCount: totals.unansweredCount,
+        doubleCount: totals.doubleCount,
+        cancelledCount: totals.cancelledCount,
+        verificationRequiredCount: totals.verificationRequiredCount,
+        totalEarnedPoints: totals.totalEarnedPoints,
+        totalMaxPoints: totals.totalMaxPoints,
+        computedScoreScale100: totals.computedScoreScale100,
+        scoreScale100: totals.scoreScale100,
+        usesEqualWeights: totals.usesEqualWeights,
+        manualScoreOverridden: false,
         items: itemsWithEvidence
       };
 
+      // Display clear answers IMMEDIATELY without waiting for ambiguous recheck
       setGradingResult(combinedResult);
 
-      if (verificationRequiredCount > 0) {
+      // Targeted Pass-2 recheck ONLY on ambiguous/flagged items (1..8 rows) in background
+      const ambiguousNumbers = itemsWithEvidence
+        .filter(
+          (it) =>
+            it.type === 'multiple_choice' &&
+            (it.needsVerification ||
+              it.detectionStatus === 'unclear' ||
+              it.detectionStatus === 'multiple_answers' ||
+              it.numberMismatch ||
+              Boolean(it.shiftWarning))
+        )
+        .map((it) => it.number);
+
+      if (ambiguousNumbers.length > 0 && ambiguousNumbers.length <= 8 && !isPdf) {
         showToast(
-          `Koreksi terbaca (${scoreScale100}). Terdapat ${verificationRequiredCount} soal meragukan/ganda yang wajib diverifikasi guru sebelum disimpan.`,
+          `Pembacaan utama selesai (${formatGraderScoreId(totals.scoreScale100)}). Memeriksa ulang ${ambiguousNumbers.length} nomor meragukan secara otomatis...`,
+          'success'
+        );
+        void handleRecheckItems(ambiguousNumbers, {
+          isBackground: true,
+          runId,
+          baseItems: itemsWithEvidence
+        });
+      } else if (totals.verificationRequiredCount > 0) {
+        showToast(
+          `Koreksi terbaca (${formatGraderScoreId(totals.scoreScale100)}). Ada ${totals.verificationRequiredCount} soal yang perlu diverifikasi guru sebelum disimpan.`,
           'error'
         );
       } else {
         showToast(
-          `Koreksi otomatis selesai! Skor sementara: ${scoreScale100} (${correctCount} benar dari ${itemsWithEvidence.length} soal).`,
+          `Koreksi otomatis selesai! Nilai sementara: ${formatGraderScoreId(totals.scoreScale100)} (${totals.correctCount} benar dari ${itemsWithEvidence.length} soal).`,
           'success'
         );
       }
@@ -1608,49 +2206,11 @@ export default function OfflineGrader() {
       setGradingError({ message, needsReload: Boolean(err?.needsReload) });
       showToast(message, 'error');
     } finally {
-      setIsGrading(false);
-      setGradingProgress('');
+      if (runId === activeRunIdRef.current) {
+        setIsGrading(false);
+        setGradingProgress('');
+      }
     }
-  };
-
-  // Recalculate totals whenever teacher edits or verifies answers
-  const recalculateResultTotals = (items: GradedItem[], prev: GradingResult): GradingResult => {
-    let correctCount = 0;
-    let wrongCount = 0;
-    let unansweredCount = 0;
-    let totalEarnedPoints = 0;
-    let totalMaxPoints = 0;
-    let verificationRequiredCount = 0;
-
-    items.forEach((it) => {
-      totalMaxPoints += Number(it.maxPoints) || 0;
-      totalEarnedPoints += Number(it.earnedPoints) || 0;
-      const ans = String(it.detectedAnswer || '').trim().toUpperCase();
-      if (it.needsVerification && !it.verifiedByTeacher) {
-        verificationRequiredCount++;
-      }
-      if (!ans || ans === 'KOSONG') {
-        unansweredCount++;
-      } else if (it.isCorrect) {
-        correctCount++;
-      } else {
-        wrongCount++;
-      }
-    });
-
-    const scoreScale100 = totalMaxPoints > 0 ? Math.round((totalEarnedPoints / totalMaxPoints) * 100) : 0;
-
-    return {
-      ...prev,
-      items,
-      correctCount,
-      wrongCount,
-      unansweredCount,
-      verificationRequiredCount,
-      totalEarnedPoints: Math.round(totalEarnedPoints * 10) / 10,
-      totalMaxPoints: Math.round(totalMaxPoints * 10) / 10,
-      scoreScale100
-    };
   };
 
   const handleTeacherSelectOption = (index: number, option: string) => {
@@ -1663,21 +2223,161 @@ export default function OfflineGrader() {
           ...item,
           detectedAnswer: 'KOSONG',
           detectionStatus: 'empty' as DetectionStatus,
+          manualStatusOverride: '' as const,
+          needsVerification: false,
           verifiedByTeacher: true,
           isCorrect: false,
           earnedPoints: 0,
-          feedback: 'Ditetapkan Kosong oleh Guru'
+          feedback: 'Ditetapkan KOSONG oleh guru (0 poin).'
+        };
+      }
+      if (clean === 'GANDA') {
+        return {
+          ...item,
+          detectedAnswer: 'GANDA',
+          detectionStatus: 'multiple_answers' as DetectionStatus,
+          manualStatusOverride: '' as const,
+          needsVerification: false,
+          verifiedByTeacher: true,
+          isCorrect: false,
+          earnedPoints: 0,
+          feedback: 'Dikonfirmasi GANDA oleh guru (tidak dihitung benar, 0 poin).'
         };
       }
       const targetKey = item.correctAnswer.trim().toUpperCase().slice(0, 1);
       const match = clean === targetKey;
+      const hadCancellation =
+        item.detectionStatus === 'corrected' ||
+        (Array.isArray(item.cancelledMarks) && item.cancelledMarks.length > 0);
       return {
         ...item,
         detectedAnswer: clean,
+        detectionStatus: (hadCancellation ? 'corrected' : 'clear') as DetectionStatus,
+        manualStatusOverride: '' as const,
+        needsVerification: false,
         verifiedByTeacher: true,
         isCorrect: match,
         earnedPoints: match ? item.maxPoints : 0,
-        feedback: `Diverifikasi Guru: Jawaban ${clean} (${match ? 'Benar' : 'Salah, Kunci ' + targetKey})`
+        feedback: `Diverifikasi guru: ${clean} (${match ? 'Benar' : `Salah, kunci ${targetKey}`}).`
+      };
+    });
+    setGradingResult(recalculateResultTotals(nextItems, gradingResult));
+  };
+
+  const handleEditItemNumber = (index: number, rawNum: string) => {
+    if (!gradingResult) return;
+    const parsed = parseInt(rawNum, 10);
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 200) return;
+
+    const matchedKey = answerKey.find((k) => Number(k.number) === parsed);
+    const nextItems = gradingResult.items.map((item, idx) => {
+      if (idx !== index) return item;
+      const nextCorrectKey = matchedKey ? matchedKey.correctAnswer : item.correctAnswer;
+      const nextMaxPts = matchedKey ? matchedKey.points : item.maxPoints;
+      const cleanAns = String(item.detectedAnswer || '').trim().toUpperCase();
+      const canAutoMatch =
+        item.type === 'multiple_choice' &&
+        ['A', 'B', 'C', 'D', 'E'].includes(cleanAns);
+      const isMatch = canAutoMatch
+        ? cleanAns === String(nextCorrectKey).trim().toUpperCase().slice(0, 1)
+        : item.isCorrect;
+
+      return {
+        ...item,
+        number: parsed,
+        printedNumber: parsed,
+        numberMismatch: false,
+        shiftWarning: undefined,
+        correctAnswer: nextCorrectKey,
+        maxPoints: nextMaxPts,
+        isCorrect: canAutoMatch ? isMatch : item.isCorrect,
+        earnedPoints: canAutoMatch ? (isMatch ? nextMaxPts : 0) : Math.min(nextMaxPts, item.earnedPoints),
+        verifiedByTeacher: true,
+        feedback: matchedKey
+          ? `Nomor diubah guru ke No. ${parsed} (kunci ${nextCorrectKey}).`
+          : `Nomor diubah guru ke No. ${parsed}.`
+      };
+    });
+    setGradingResult(recalculateResultTotals(nextItems, gradingResult));
+  };
+
+  const handleChangeItemStatus = (index: number, nextStatus: DisplayAnswerStatus) => {
+    if (!gradingResult) return;
+    const nextItems = gradingResult.items.map((item, idx) => {
+      if (idx !== index) return item;
+      if (nextStatus === 'PERLU VERIFIKASI') {
+        return {
+          ...item,
+          manualStatusOverride: 'PERLU VERIFIKASI' as DisplayAnswerStatus,
+          needsVerification: true,
+          verifiedByTeacher: false,
+          isCorrect: false,
+          earnedPoints: 0,
+          feedback: 'Ditandai PERLU VERIFIKASI oleh guru.'
+        };
+      }
+      if (nextStatus === 'KOSONG') {
+        return {
+          ...item,
+          detectedAnswer: 'KOSONG',
+          detectionStatus: 'empty' as DetectionStatus,
+          manualStatusOverride: 'KOSONG' as DisplayAnswerStatus,
+          needsVerification: false,
+          verifiedByTeacher: true,
+          isCorrect: false,
+          earnedPoints: 0,
+          feedback: 'Status diubah guru ke KOSONG (0 poin).'
+        };
+      }
+      if (nextStatus === 'GANDA') {
+        return {
+          ...item,
+          detectedAnswer: 'GANDA',
+          detectionStatus: 'multiple_answers' as DetectionStatus,
+          manualStatusOverride: 'GANDA' as DisplayAnswerStatus,
+          needsVerification: false,
+          verifiedByTeacher: true,
+          isCorrect: false,
+          earnedPoints: 0,
+          feedback: 'Status diubah guru ke GANDA (0 poin).'
+        };
+      }
+      if (nextStatus === 'DIBATALKAN') {
+        const cleanAns = String(item.detectedAnswer || '').trim().toUpperCase();
+        const isLetter = ['A', 'B', 'C', 'D', 'E'].includes(cleanAns);
+        const targetKey = item.correctAnswer.trim().toUpperCase().slice(0, 1);
+        const match = isLetter && cleanAns === targetKey;
+        return {
+          ...item,
+          detectionStatus: 'corrected' as DetectionStatus,
+          manualStatusOverride: 'DIBATALKAN' as DisplayAnswerStatus,
+          needsVerification: false,
+          verifiedByTeacher: true,
+          isCorrect: item.type === 'multiple_choice' ? match : item.isCorrect,
+          earnedPoints:
+            item.type === 'multiple_choice' ? (match ? item.maxPoints : 0) : item.earnedPoints,
+          feedback: isLetter
+            ? `Status ralat/dibatalkan diverifikasi guru — jawaban akhir ${cleanAns} (${match ? 'Benar' : 'Salah'}).`
+            : 'Status ditandai DIBATALKAN oleh guru.'
+        };
+      }
+      const makeCorrect = nextStatus === 'BENAR';
+      const targetAns =
+        makeCorrect &&
+        item.type === 'multiple_choice' &&
+        (item.detectedAnswer === 'KOSONG' || item.detectedAnswer === 'GANDA' || item.detectedAnswer === 'TIDAK_JELAS')
+          ? item.correctAnswer.trim().toUpperCase().slice(0, 1)
+          : item.detectedAnswer;
+      return {
+        ...item,
+        detectedAnswer: targetAns,
+        detectionStatus: (item.detectionStatus === 'corrected' ? 'corrected' : 'clear') as DetectionStatus,
+        manualStatusOverride: nextStatus,
+        needsVerification: false,
+        verifiedByTeacher: true,
+        isCorrect: makeCorrect,
+        earnedPoints: makeCorrect ? item.maxPoints : 0,
+        feedback: `Status ditetapkan ${nextStatus} oleh guru.`
       };
     });
     setGradingResult(recalculateResultTotals(nextItems, gradingResult));
@@ -1690,6 +2390,7 @@ export default function OfflineGrader() {
       return {
         ...item,
         detectedAnswer: newVal,
+        needsVerification: false,
         verifiedByTeacher: true
       };
     });
@@ -1700,13 +2401,23 @@ export default function OfflineGrader() {
     if (!gradingResult) return;
     const nextItems = gradingResult.items.map((item, idx) => {
       if (idx !== index) return item;
+      const ans = String(item.detectedAnswer || '').trim().toUpperCase();
+      if (!item.isCorrect && (ans === 'KOSONG' || ans === 'GANDA' || ans === 'TIDAK_JELAS')) {
+        showToast(
+          `No. ${item.number} berstatus ${ans}. Pilih jawaban akhir (A–E) terlebih dahulu jika ingin menetapkan Benar.`,
+          'error'
+        );
+        return item;
+      }
       const nextCorrect = !item.isCorrect;
       return {
         ...item,
+        manualStatusOverride: (nextCorrect ? 'BENAR' : 'SALAH') as DisplayAnswerStatus,
+        needsVerification: false,
         verifiedByTeacher: true,
         isCorrect: nextCorrect,
         earnedPoints: nextCorrect ? item.maxPoints : 0,
-        feedback: nextCorrect ? 'Disetujui Benar oleh Guru' : 'Ditetapkan Salah oleh Guru'
+        feedback: nextCorrect ? 'Disetujui BENAR oleh guru.' : 'Ditetapkan SALAH oleh guru.'
       };
     });
     setGradingResult(recalculateResultTotals(nextItems, gradingResult));
@@ -1715,54 +2426,163 @@ export default function OfflineGrader() {
   const handleVerifyItem = (index: number) => {
     if (!gradingResult) return;
     const item = gradingResult.items[index];
-    if (
-      item.type === 'multiple_choice' &&
-      (item.detectedAnswer === 'GANDA' || item.detectedAnswer === 'TIDAK_JELAS')
-    ) {
-      showToast(`Pilih jawaban akhir (A–E atau Kosong) pada No. ${item.number} terlebih dahulu untuk memverifikasi.`, 'error');
+    const clean = String(item.detectedAnswer || '').trim().toUpperCase();
+    if (item.type === 'multiple_choice' && clean === 'TIDAK_JELAS') {
+      showToast(
+        `Pilih jawaban akhir (A–E, Kosong, atau Ganda) pada No. ${item.number} terlebih dahulu.`,
+        'error'
+      );
       return;
     }
     const nextItems = gradingResult.items.map((it, idx) =>
-      idx === index ? { ...it, verifiedByTeacher: true } : it
+      idx === index
+        ? {
+            ...it,
+            needsVerification: false,
+            manualStatusOverride: it.manualStatusOverride === 'PERLU VERIFIKASI' ? '' : it.manualStatusOverride,
+            verifiedByTeacher: true,
+            ...(clean === 'GANDA' || clean === 'KOSONG'
+              ? { isCorrect: false, earnedPoints: 0 }
+              : {}),
+            feedback:
+              clean === 'GANDA'
+                ? 'Dikonfirmasi GANDA oleh guru (0 poin).'
+                : it.feedback || 'Disetujui oleh guru.'
+          }
+        : it
     );
     setGradingResult(recalculateResultTotals(nextItems, gradingResult));
   };
 
   const handleEditItemPoints = (index: number, rawPoints: string) => {
     if (!gradingResult) return;
-    const val = Math.max(0, parseFloat(rawPoints) || 0);
+    const val = Math.max(0, parseFloat(rawPoints.replace(',', '.')) || 0);
     const nextItems = gradingResult.items.map((item, idx) => {
       if (idx !== index) return item;
-      const clamped = Math.min(item.maxPoints, val);
+      const clamped = roundScoreMax2(Math.min(item.maxPoints, val));
+      const isDoubleOrEmpty =
+        item.detectedAnswer === 'KOSONG' || item.detectedAnswer === 'GANDA';
       return {
         ...item,
+        needsVerification: false,
         verifiedByTeacher: true,
-        earnedPoints: clamped,
-        isCorrect: clamped >= item.maxPoints * 0.6
+        earnedPoints: isDoubleOrEmpty ? 0 : clamped,
+        isCorrect: isDoubleOrEmpty ? false : clamped >= item.maxPoints * 0.6
       };
     });
     setGradingResult(recalculateResultTotals(nextItems, gradingResult));
   };
 
+  const handleManualScoreOverrideChange = (rawVal: string) => {
+    setManualScoreOverride(rawVal);
+    if (gradingResult) {
+      setGradingResult(recalculateResultTotals(gradingResult.items, gradingResult, rawVal));
+    }
+  };
+
+  const duplicateQuestionNumbers = useMemo(() => {
+    if (!gradingResult) return [] as number[];
+    const counts = new Map<number, number>();
+    gradingResult.items.forEach((it) => {
+      const n = Number(it.number);
+      counts.set(n, (counts.get(n) || 0) + 1);
+    });
+    return Array.from(counts.entries())
+      .filter(([, count]) => count > 1)
+      .map(([n]) => n)
+      .sort((a, b) => a - b);
+  }, [gradingResult]);
+
   const unverifiedItems = useMemo(() => {
     if (!gradingResult) return [];
-    return gradingResult.items.filter(
-      (it) =>
-        (it.needsVerification && !it.verifiedByTeacher) ||
-        it.detectedAnswer === 'GANDA' ||
-        it.detectedAnswer === 'TIDAK_JELAS'
-    );
+    return gradingResult.items.filter((it) => isItemPendingVerification(it));
   }, [gradingResult]);
+
+  const activeSlotKey = useMemo(
+    () =>
+      buildAssessmentSlotKey(
+        effectiveSubject,
+        assessmentCategory,
+        examTitle.trim() || 'Penilaian Offline',
+        assessmentDate
+      ),
+    [effectiveSubject, assessmentCategory, examTitle, assessmentDate]
+  );
+
+  const matchingExistingHistory = useMemo(() => {
+    if (editingHistoryId) {
+      return historyRecords.find((r) => r.id === editingHistoryId) || null;
+    }
+    if (!resolvedStudentName || !effectiveSubject || !assessmentDate) return null;
+    const targetId =
+      studentInputMode === 'roster'
+        ? selectedStudentFromRoster?.id || ''
+        : students.find(
+            (s) => s.name.trim().toLowerCase() === manualStudentName.trim().toLowerCase()
+          )?.id || '';
+    return (
+      historyRecords.find((r) => {
+        const sameStudent = targetId
+          ? r.studentId === targetId
+          : r.studentName.trim().toLowerCase() === resolvedStudentName.trim().toLowerCase();
+        if (!sameStudent) return false;
+        const recSlot =
+          r.slotKey ||
+          buildAssessmentSlotKey(
+            r.subject,
+            r.assessmentCategory,
+            r.title || 'Penilaian Offline',
+            r.assessmentDate || ''
+          );
+        return recSlot === activeSlotKey;
+      }) || null
+    );
+  }, [
+    editingHistoryId,
+    historyRecords,
+    resolvedStudentName,
+    effectiveSubject,
+    assessmentDate,
+    studentInputMode,
+    selectedStudentFromRoster?.id,
+    students,
+    manualStudentName,
+    activeSlotKey
+  ]);
+
+  const filteredResultItems = useMemo(() => {
+    if (!gradingResult) return [] as Array<{ item: GradedItem; idx: number }>;
+    return gradingResult.items
+      .map((item, idx) => ({ item, idx }))
+      .filter(({ item }) => {
+        if (resultFilter === 'all') return true;
+        const disp = resolveDisplayAnswerStatus(item);
+        if (resultFilter === 'verify') return isItemPendingVerification(item);
+        if (resultFilter === 'double') return disp === 'GANDA' || item.detectedAnswer === 'GANDA';
+        if (resultFilter === 'cancelled') {
+          return (
+            disp === 'DIBATALKAN' ||
+            item.detectionStatus === 'corrected' ||
+            (Array.isArray(item.cancelledMarks) && item.cancelledMarks.length > 0)
+          );
+        }
+        if (resultFilter === 'empty') return disp === 'KOSONG' || item.detectedAnswer === 'KOSONG';
+        if (resultFilter === 'wrong') return !item.isCorrect && item.detectedAnswer !== 'KOSONG';
+        return true;
+      });
+  }, [gradingResult, resultFilter]);
 
   const canFinalizeAndSave =
     Boolean(gradingResult) &&
     Boolean(resolvedStudentName) &&
     Boolean(effectiveSubject) &&
     Boolean(assessmentDate) &&
+    !isRechecking &&
+    duplicateQuestionNumbers.length === 0 &&
     unverifiedItems.length === 0 &&
     teacherApprovedFinal;
 
-  // Upload original photo to Firebase Storage safely (with fast timeout), or compact fallback <= 180KB if Storage unavailable
+  // Upload untouched ORIGINAL photo to Firebase Storage safely (with fast timeout), or compact fallback <= 180KB
   const persistOriginalPhoto = async (historyDocId: string): Promise<string> => {
     if (!selectedFile || selectedFile.type === 'application/pdf') return '';
     try {
@@ -1788,12 +2608,115 @@ export default function OfflineGrader() {
     }
   };
 
-  // Save verified grading result directly into existing grades collection & correction history
+  // Load any saved history entry back into Stage 4 for manual editing & revision tracking
+  const handleLoadHistoryForEdit = (rec: OfflineHistoryRecord) => {
+    activeRunIdRef.current += 1;
+    setDetailModalRecord(null);
+    setIsRechecking(false);
+    setRecheckStatusText('');
+    setPhotoRejection(null);
+    setGradingError(null);
+    setResultFilter('all');
+
+    // Match student in roster or switch to manual
+    const rosterHit = students.find((s) => s.id === rec.studentId);
+    if (rosterHit) {
+      setStudentInputMode('roster');
+      setSelectedStudentId(rosterHit.id);
+    } else {
+      setStudentInputMode('manual');
+      setManualStudentName(rec.studentName);
+      setManualStudentAbsen(rec.studentAbsen || '');
+    }
+
+    if (subjects.includes(rec.subject)) {
+      setSelectedSubject(rec.subject);
+    } else {
+      setSelectedSubject('__custom__');
+      setCustomSubject(rec.subject);
+    }
+    setAssessmentCategory(rec.assessmentCategory || 'ulanganHarian');
+    setAssessmentDate(rec.assessmentDate || getTodayDateString());
+    setExamTitle(rec.title || 'Penilaian Offline');
+
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    setSelectedFile(null);
+    setPreviewUrl('');
+    setOrientedPhotoDataUrl(rec.originalPhotoUrl || '');
+    setEditingHistoryId(rec.id);
+    setEditingOriginalPhotoUrl(rec.originalPhotoUrl || '');
+
+    const loadedItems: GradedItem[] = (rec.items || []).map((it) => ({
+      ...it,
+      verifiedByTeacher: it.verifiedByTeacher ?? true
+    }));
+
+    const isOverridden = Boolean(rec.manualScoreOverridden);
+    const overrideText = isOverridden ? String(roundScoreMax2(rec.scoreScale100)) : '';
+    setManualScoreOverride(overrideText);
+    setEditingScoreInline(false);
+
+    const totals = computeGraderSummaryTotals(
+      loadedItems,
+      isOverridden ? roundScoreMax2(rec.scoreScale100) : null
+    );
+
+    setGradingResult({
+      isPhotoAcceptable: true,
+      qualityStatus: rec.qualityStatus || 'good',
+      qualityIssues: [],
+      qualityFeedback: 'Memuat data koreksi tersimpan untuk diedit ulang.',
+      overallNotes: '',
+      layoutColumns: rec.layoutColumns || 1,
+      totalQuestions: totals.totalQuestions,
+      correctCount: totals.correctCount,
+      wrongCount: totals.wrongCount,
+      unansweredCount: totals.unansweredCount,
+      doubleCount: totals.doubleCount,
+      cancelledCount: totals.cancelledCount,
+      verificationRequiredCount: totals.verificationRequiredCount,
+      totalEarnedPoints: totals.totalEarnedPoints,
+      totalMaxPoints: totals.totalMaxPoints,
+      computedScoreScale100: totals.computedScoreScale100,
+      scoreScale100: totals.scoreScale100,
+      usesEqualWeights: totals.usesEqualWeights,
+      manualScoreOverridden: isOverridden,
+      items: loadedItems
+    });
+
+    lastSavedSnapshotRef.current = {
+      historyId: rec.id,
+      scoreScale100: rec.scoreScale100,
+      items: loadedItems,
+      revisionHistory: Array.isArray(rec.revisionHistory) ? rec.revisionHistory : []
+    };
+
+    setTeacherApprovedFinal(false);
+    setGradeJustSavedForStudent('');
+    setIsKeyCollapsed(true);
+
+    setTimeout(() => {
+      resultsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 100);
+    showToast(
+      `Membuka hasil koreksi ${rec.studentName} untuk diedit ulang. Perubahan akan memperbarui data lama tanpa duplikasi.`,
+      'success'
+    );
+  };
+
+  // Save verified grading result WITHOUT duplicating grades + record revision history
   const handleSaveGradeToDatabase = async () => {
     if (!gradingResult) return;
+    if (duplicateQuestionNumbers.length > 0) {
+      showToast(
+        `Terdapat nomor soal ganda (${duplicateQuestionNumbers.map((n) => `No. ${n}`).join(', ')}). Perbaiki nomor soal sebelum menyimpan.`,
+        'error'
+      );
+      return;
+    }
     if (unverifiedItems.length > 0) {
       showToast(
-        `Masih ada ${unverifiedItems.length} nomor (${unverifiedItems.map((u) => `No. ${u.number}`).join(', ')}) yang meragukan/ganda dan belum diverifikasi guru.`,
+        `Masih ada ${unverifiedItems.length} nomor (${unverifiedItems.map((u) => `No. ${u.number}`).join(', ')}) yang wajib diverifikasi guru sebelum disimpan.`,
         'error'
       );
       return;
@@ -1806,6 +2729,9 @@ export default function OfflineGrader() {
     setSavingGrade(true);
     try {
       const nowIso = new Date().toISOString();
+      const cleanTitle = examTitle.trim() || 'Penilaian Offline';
+      const slotKey = buildAssessmentSlotKey(effectiveSubject, assessmentCategory, cleanTitle, assessmentDate);
+      const editorName = userData?.name || 'Guru';
 
       // 1. Resolve student record (roster match or auto-register manual student in existing `students` collection)
       let targetStudentId = '';
@@ -1841,112 +2767,200 @@ export default function OfflineGrader() {
         }
       }
 
-      const historyDocId = `${targetStudentId}_${(examTitle.trim() || 'penilaian').replace(/[^a-zA-Z0-9]/g, '_').slice(0, 28)}_${Date.now()}`;
+      // 2. Duplicate-free document ID lookup (update existing doc for same student + assessment slot!)
+      const existingRec =
+        (editingHistoryId ? historyRecords.find((r) => r.id === editingHistoryId) : null) ||
+        historyRecords.find((r) => {
+          if (r.studentId !== targetStudentId) return false;
+          const rSlot =
+            r.slotKey ||
+            buildAssessmentSlotKey(
+              r.subject,
+              r.assessmentCategory,
+              r.title || 'Penilaian Offline',
+              r.assessmentDate || ''
+            );
+          return rSlot === slotKey;
+        }) ||
+        null;
 
-      // 2. Store original photo safely
-      const originalPhotoUrl = await persistOriginalPhoto(historyDocId);
+      const isUpdatingExisting = Boolean(existingRec || editingHistoryId);
+      const historyDocId =
+        existingRec?.id ||
+        editingHistoryId ||
+        `${targetStudentId}_${slotKey.slice(0, 48)}`;
+
+      // 3. Store original photo safely (preserve existing photo if editing without uploading a new one)
+      let originalPhotoUrl = editingOriginalPhotoUrl || existingRec?.originalPhotoUrl || '';
+      if (selectedFile && selectedFile.type !== 'application/pdf') {
+        const uploaded = await persistOriginalPhoto(historyDocId);
+        if (uploaded) originalPhotoUrl = uploaded;
+      }
+
+      const sortedFinalItems = [...gradingResult.items].sort((a, b) => a.number - b.number);
+      const finalScore = roundScoreMax2(gradingResult.scoreScale100);
 
       // Keep Firestore document size safely well below 1MB even for large sheets
-      const shouldKeepInlineThumbnails = gradingResult.items.length <= 25;
-      const serializedItems = gradingResult.items.map((it) => {
-        const clean: any = {
+      const shouldKeepInlineThumbnails = sortedFinalItems.length <= 25;
+      const serializedItems = sortedFinalItems.map((it) => {
+        const clean: Record<string, any> = {
           number: it.number,
           type: it.type,
           correctAnswer: it.correctAnswer,
           maxPoints: it.maxPoints,
-          rawMarksObserved: it.rawMarksObserved,
+          rawMarksObserved: it.rawMarksObserved || '',
           detectedAnswer: it.detectedAnswer,
           detectionStatus: it.detectionStatus,
-          needsVerification: it.needsVerification,
-          verifiedByTeacher: it.verifiedByTeacher,
-          isCorrect: it.isCorrect,
-          earnedPoints: it.earnedPoints,
-          confidence: it.confidence,
-          feedback: it.feedback
+          needsVerification: Boolean(it.needsVerification),
+          verifiedByTeacher: Boolean(it.verifiedByTeacher),
+          isCorrect: Boolean(it.isCorrect),
+          earnedPoints: roundScoreMax2(it.earnedPoints),
+          confidence: it.confidence || 'medium',
+          feedback: it.feedback || ''
         };
+        if (typeof it.printedNumber === 'number') clean.printedNumber = it.printedNumber;
+        if (it.numberMismatch) clean.numberMismatch = true;
+        if (Array.isArray(it.activeMarks) && it.activeMarks.length > 0) clean.activeMarks = it.activeMarks;
+        if (Array.isArray(it.cancelledMarks) && it.cancelledMarks.length > 0) clean.cancelledMarks = it.cancelledMarks;
+        if (it.markType) clean.markType = it.markType;
+        if (it.initialDetectedAnswer) clean.initialDetectedAnswer = it.initialDetectedAnswer;
+        if (typeof it.confidencePercent === 'number') clean.confidencePercent = it.confidencePercent;
+        if (it.manualStatusOverride) clean.manualStatusOverride = it.manualStatusOverride;
+        if (it.rechecked) clean.rechecked = true;
+        if (it.recheckDisagreed) clean.recheckDisagreed = true;
+        if (it.recheckNote) clean.recheckNote = it.recheckNote;
         if (it.bbox) clean.bbox = it.bbox;
-        if (shouldKeepInlineThumbnails && it.evidenceCropUrl && it.evidenceCropUrl.length < 18000) {
+        if (shouldKeepInlineThumbnails && it.evidenceCropUrl && it.evidenceCropUrl.length < 16000) {
           clean.evidenceCropUrl = it.evidenceCropUrl;
         }
         return clean;
       });
 
-      // 3. Save full correction history & audit trail
-      await setDoc(doc(db, 'koreksi_foto_offline', historyDocId), {
-        keyId: activeKeyId || '',
-        title: examTitle.trim() || 'Penilaian Offline',
-        classId: selectedClass,
-        subject: effectiveSubject,
-        assessmentCategory,
-        assessmentDate,
-        studentId: targetStudentId,
-        studentName: targetStudentName,
-        studentAbsen: targetStudentAbsen,
-        studentSource: studentInputMode === 'manual' ? 'input_manual' : 'daftar_kelas',
-        scoreScale100: gradingResult.scoreScale100,
-        totalEarnedPoints: gradingResult.totalEarnedPoints,
-        totalMaxPoints: gradingResult.totalMaxPoints,
-        correctCount: gradingResult.correctCount,
-        wrongCount: gradingResult.wrongCount,
-        unansweredCount: gradingResult.unansweredCount,
-        totalQuestions: gradingResult.totalQuestions,
-        qualityStatus: gradingResult.qualityStatus,
-        originalPhotoUrl,
-        items: serializedItems,
-        verifiedBy: userData?.name || 'Guru',
-        approvedAtIso: nowIso,
-        gradedBy: userData?.name || 'Guru',
-        gradedAtIso: nowIso,
-        createdAt: serverTimestamp()
-      });
+      // 4. Build revision audit log entry (stored inside the same `koreksi_foto_offline` doc)
+      const prevRevList: RevisionLogEntry[] = Array.isArray(existingRec?.revisionHistory)
+        ? [...existingRec!.revisionHistory!]
+        : Array.isArray(lastSavedSnapshotRef.current?.revisionHistory) &&
+            lastSavedSnapshotRef.current?.historyId === historyDocId
+          ? [...lastSavedSnapshotRef.current.revisionHistory]
+          : [];
 
-      // 4. Sync strictly to existing `grades/{studentId}.gradesBySubject[effectiveSubject]`
+      const prevItemsForDiff =
+        existingRec?.items ||
+        (lastSavedSnapshotRef.current?.historyId === historyDocId
+          ? lastSavedSnapshotRef.current.items
+          : []);
+      const prevScoreForDiff =
+        existingRec?.scoreScale100 ??
+        (lastSavedSnapshotRef.current?.historyId === historyDocId
+          ? lastSavedSnapshotRef.current.scoreScale100
+          : finalScore);
+
+      const diffLines = isUpdatingExisting
+        ? buildRevisionDiff(prevItemsForDiff, sortedFinalItems, prevScoreForDiff, finalScore)
+        : sortedFinalItems
+            .filter(
+              (it) =>
+                it.verifiedByTeacher &&
+                it.initialDetectedAnswer &&
+                it.initialDetectedAnswer !== it.detectedAnswer
+            )
+            .map((it) => `No. ${it.number}: AI ${it.initialDetectedAnswer} → Guru ${it.detectedAnswer}`)
+            .slice(0, 20);
+
+      if (gradingResult.manualScoreOverridden && !diffLines.some((l) => l.startsWith('Nilai akhir'))) {
+        diffLines.push(
+          `Penyesuaian nilai akhir manual: ${formatGraderScoreId(gradingResult.computedScoreScale100 ?? finalScore)} → ${formatGraderScoreId(finalScore)}`
+        );
+      }
+
+      const newRevEntry: RevisionLogEntry = {
+        editedAtIso: nowIso,
+        editedBy: editorName,
+        previousScore: roundScoreMax2(prevScoreForDiff),
+        newScore: finalScore,
+        action: !isUpdatingExisting
+          ? 'simpan_awal'
+          : editingHistoryId
+            ? 'edit_riwayat'
+            : 'perbarui_hasil',
+        reason: !isUpdatingExisting
+          ? diffLines.length > 0
+            ? `Simpan awal (${diffLines.length} penyesuaian guru)`
+            : 'Simpan hasil koreksi awal terverifikasi'
+          : diffLines.length > 0
+            ? `Diperbarui (${diffLines.length} perubahan)`
+            : 'Disimpan ulang tanpa perubahan butir',
+        changes: diffLines
+      };
+
+      const nextRevisionHistory = [...prevRevList, newRevEntry].slice(-40);
+
+      // 5. Save/Update full correction history & audit trail (same doc ID = zero duplicates!)
+      await setDoc(
+        doc(db, 'koreksi_foto_offline', historyDocId),
+        {
+          slotKey,
+          keyId: activeKeyId || '',
+          title: cleanTitle,
+          classId: selectedClass,
+          subject: effectiveSubject,
+          assessmentCategory,
+          assessmentDate,
+          studentId: targetStudentId,
+          studentName: targetStudentName,
+          studentAbsen: targetStudentAbsen,
+          studentSource: studentInputMode === 'manual' ? 'input_manual' : 'daftar_kelas',
+          scoreScale100: finalScore,
+          computedScoreScale100: roundScoreMax2(gradingResult.computedScoreScale100 ?? finalScore),
+          manualScoreOverridden: Boolean(gradingResult.manualScoreOverridden),
+          totalEarnedPoints: roundScoreMax2(gradingResult.totalEarnedPoints),
+          totalMaxPoints: roundScoreMax2(gradingResult.totalMaxPoints),
+          correctCount: gradingResult.correctCount,
+          wrongCount: gradingResult.wrongCount,
+          unansweredCount: gradingResult.unansweredCount,
+          doubleCount: gradingResult.doubleCount || 0,
+          cancelledCount: gradingResult.cancelledCount || 0,
+          layoutColumns: gradingResult.layoutColumns || 1,
+          totalQuestions: gradingResult.totalQuestions,
+          qualityStatus: gradingResult.qualityStatus,
+          originalPhotoUrl,
+          items: serializedItems,
+          revisionHistory: nextRevisionHistory,
+          verifiedBy: editorName,
+          approvedAtIso: nowIso,
+          gradedBy: existingRec?.gradedBy || editorName,
+          gradedAtIso: existingRec?.gradedAtIso || nowIso,
+          updatedAtIso: nowIso,
+          updatedAt: serverTimestamp(),
+          ...(isUpdatingExisting ? {} : { createdAt: serverTimestamp() })
+        },
+        { merge: true }
+      );
+
+      // 6. Sync strictly to existing `grades/{studentId}.gradesBySubject[effectiveSubject]` WITHOUT duplicates!
       const gradeRef = doc(db, 'grades', targetStudentId);
       const gradeSnap = await getDoc(gradeRef);
       const existingData = gradeSnap.exists() ? gradeSnap.data() : {};
       const gradesBySubject = existingData.gradesBySubject || {};
-      const currentSubj = gradesBySubject[effectiveSubject] || {
-        tugas: [],
-        ulanganHarian: [],
-        pts: '',
-        pas: ''
-      };
-
-      const scoreStr = String(gradingResult.scoreScale100);
-      const updatedSubj = { ...currentSubj };
-
-      if (assessmentCategory === 'tugas') {
-        const list = Array.isArray(currentSubj.tugas)
-          ? currentSubj.tugas.map((x: any) => String(x).trim()).filter(Boolean)
-          : currentSubj.tugas
-            ? [String(currentSubj.tugas)]
-            : [];
-        updatedSubj.tugas = [...list, scoreStr];
-      } else if (assessmentCategory === 'ulanganHarian') {
-        const list = Array.isArray(currentSubj.ulanganHarian)
-          ? currentSubj.ulanganHarian.map((x: any) => String(x).trim()).filter(Boolean)
-          : currentSubj.ulanganHarian
-            ? [String(currentSubj.ulanganHarian)]
-            : [];
-        updatedSubj.ulanganHarian = [...list, scoreStr];
-      } else if (assessmentCategory === 'pts') {
-        updatedSubj.pts = scoreStr;
-      } else if (assessmentCategory === 'pas') {
-        updatedSubj.pas = scoreStr;
-      }
-
-      const existingMeta = Array.isArray(existingData.offlineAssessmentsMeta)
+      const currentSubj = gradesBySubject[effectiveSubject];
+      const existingMeta: OfflineAssessmentMetaEntry[] = Array.isArray(existingData.offlineAssessmentsMeta)
         ? existingData.offlineAssessmentsMeta
         : [];
-      const newMetaEntry = {
-        historyId: historyDocId,
-        subject: effectiveSubject,
-        category: assessmentCategory,
-        title: examTitle.trim() || 'Penilaian Offline',
-        assessmentDate,
-        score: gradingResult.scoreScale100,
-        savedAtIso: nowIso
-      };
+
+      const { updatedSubj, updatedMeta, wasUpdated } = upsertSubjectGradeNoDuplicate(
+        currentSubj,
+        existingMeta,
+        {
+          historyId: historyDocId,
+          slotKey,
+          subject: effectiveSubject,
+          category: assessmentCategory,
+          title: cleanTitle,
+          assessmentDate,
+          score: finalScore,
+          nowIso
+        }
+      );
 
       await setDoc(
         gradeRef,
@@ -1958,7 +2972,7 @@ export default function OfflineGrader() {
             ...gradesBySubject,
             [effectiveSubject]: updatedSubj
           },
-          offlineAssessmentsMeta: [...existingMeta, newMetaEntry].slice(-80),
+          offlineAssessmentsMeta: updatedMeta,
           academicYearId: existingData.academicYearId || 'active',
           lastUpdatedFromOfflineGrader: serverTimestamp()
         },
@@ -1969,7 +2983,7 @@ export default function OfflineGrader() {
         await logActivity(
           userData.name,
           userData.assigned_class || 'Admin',
-          `Menyimpan hasil koreksi foto (${CATEGORY_LABELS[assessmentCategory]}) "${examTitle}" tgl ${assessmentDate} untuk ${targetStudentName} (${effectiveSubject}: ${gradingResult.scoreScale100})`
+          `${isUpdatingExisting || wasUpdated ? 'Memperbarui' : 'Menyimpan'} hasil koreksi foto (${CATEGORY_LABELS[assessmentCategory]}) "${cleanTitle}" tgl ${assessmentDate} untuk ${targetStudentName} (${effectiveSubject}: ${formatGraderScoreId(finalScore)})`
         );
       }
 
@@ -1977,10 +2991,21 @@ export default function OfflineGrader() {
       if (keyDirtyRef.current || !activeKeyId) {
         persistActiveAnswerKey(true).catch(() => {});
       }
+
+      setEditingHistoryId(historyDocId);
+      setEditingOriginalPhotoUrl(originalPhotoUrl);
+      lastSavedSnapshotRef.current = {
+        historyId: historyDocId,
+        scoreScale100: finalScore,
+        items: sortedFinalItems,
+        revisionHistory: nextRevisionHistory
+      };
       setGradeJustSavedForStudent(targetStudentId);
 
       showToast(
-        `Nilai ${targetStudentName} (${gradingResult.scoreScale100}) berhasil disimpan ke ${CATEGORY_LABELS[assessmentCategory]} ${effectiveSubject}. Klik "Siswa Berikutnya" untuk lanjut dengan kunci jawaban yang sama.`,
+        isUpdatingExisting || wasUpdated
+          ? `Nilai ${targetStudentName} berhasil diperbarui menjadi ${formatGraderScoreId(finalScore)} pada ${CATEGORY_LABELS[assessmentCategory]} ${effectiveSubject} (tanpa duplikasi).`
+          : `Nilai ${targetStudentName} (${formatGraderScoreId(finalScore)}) berhasil disimpan ke ${CATEGORY_LABELS[assessmentCategory]} ${effectiveSubject}. Klik "Siswa Berikutnya" untuk lanjut.`,
         'success'
       );
     } catch (err: any) {
@@ -1993,11 +3018,22 @@ export default function OfflineGrader() {
 
   const handleNextStudent = () => {
     if (previewUrl) URL.revokeObjectURL(previewUrl);
+    activeRunIdRef.current += 1;
     setSelectedFile(null);
     setPreviewUrl('');
     setOrientedPhotoDataUrl('');
+    setLastImageEnhanced(false);
     setRotationDeg(0);
     setGradingResult(null);
+    setIsRechecking(false);
+    setRecheckStatusText('');
+    setRecheckingNumber(null);
+    setResultFilter('all');
+    setManualScoreOverride('');
+    setEditingScoreInline(false);
+    setEditingHistoryId('');
+    setEditingOriginalPhotoUrl('');
+    lastSavedSnapshotRef.current = null;
     setPhotoRejection(null);
     setTeacherApprovedFinal(false);
     setGradeJustSavedForStudent('');
@@ -2054,7 +3090,7 @@ export default function OfflineGrader() {
         r.studentName,
         `${r.title}\n${r.subject} (${CATEGORY_LABELS[r.assessmentCategory] || r.assessmentCategory})`,
         `${r.correctCount} / ${r.totalQuestions}`,
-        String(r.scoreScale100)
+        formatGraderScoreId(r.scoreScale100)
       ]),
       theme: 'grid',
       headStyles: { fillColor: [67, 56, 202] },
@@ -2074,6 +3110,11 @@ export default function OfflineGrader() {
   const handleDeleteHistory = async (id: string) => {
     try {
       await deleteDoc(doc(db, 'koreksi_foto_offline', id));
+      if (editingHistoryId === id) {
+        setEditingHistoryId('');
+        setEditingOriginalPhotoUrl('');
+        lastSavedSnapshotRef.current = null;
+      }
       showToast('Riwayat koreksi dihapus.', 'success');
     } catch {
       showToast('Gagal menghapus riwayat.', 'error');
@@ -2081,41 +3122,50 @@ export default function OfflineGrader() {
   };
 
   const renderDetectionBadge = (item: GradedItem) => {
-    if (item.detectionStatus === 'multiple_answers') {
+    const status = resolveDisplayAnswerStatus(item);
+    if (status === 'PERLU VERIFIKASI') {
       return (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300 text-[11px] font-bold">
-          <AlertTriangle className="w-3 h-3 shrink-0" />
-          Jawaban Ganda
-        </span>
-      );
-    }
-    if (item.detectionStatus === 'unclear') {
-      return (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 text-[11px] font-bold">
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 text-[10px] font-extrabold tracking-wide">
           <AlertCircle className="w-3 h-3 shrink-0" />
-          Tidak Jelas
+          PERLU VERIFIKASI
         </span>
       );
     }
-    if (item.detectionStatus === 'corrected') {
+    if (status === 'GANDA') {
       return (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 text-[11px] font-bold">
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300 text-[10px] font-extrabold tracking-wide">
+          <AlertTriangle className="w-3 h-3 shrink-0" />
+          GANDA
+        </span>
+      );
+    }
+    if (status === 'DIBATALKAN') {
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 text-[10px] font-extrabold tracking-wide">
           <RotateCw className="w-3 h-3 shrink-0" />
-          Ralat Terdeteksi
+          DIBATALKAN
         </span>
       );
     }
-    if (item.detectionStatus === 'empty') {
+    if (status === 'KOSONG') {
       return (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-semibold">
-          Kosong
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[10px] font-extrabold tracking-wide">
+          KOSONG
+        </span>
+      );
+    }
+    if (status === 'BENAR') {
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 text-[10px] font-extrabold tracking-wide">
+          <Check className="w-3 h-3 shrink-0" />
+          BENAR
         </span>
       );
     }
     return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold">
-        <Check className="w-3 h-3 shrink-0" />
-        Tanda Jelas
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[10px] font-extrabold tracking-wide">
+        <X className="w-3 h-3 shrink-0" />
+        SALAH
       </span>
     );
   };
@@ -2840,43 +3890,57 @@ export default function OfflineGrader() {
               ) : (
                 <>
                   {/* Photo Guidelines + Upload Buttons */}
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
-                    <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                      <strong>Syarat Foto Layak:</strong> Jelas (tidak buram), tidak terpotong, pencahayaan cukup, dan diambil tegak lurus dari atas.
-                    </p>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <input
-                        ref={fileInputRef}
-                        type="file"
-                        accept="image/*,application/pdf"
-                        onChange={handleFileChosen}
-                        className="hidden"
-                      />
-                      <input
-                        ref={cameraInputRef}
-                        type="file"
-                        accept="image/*"
-                        capture="environment"
-                        onChange={handleFileChosen}
-                        className="hidden"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => cameraInputRef.current?.click()}
-                        className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Camera className="w-3.5 h-3.5" />
-                        <span>Kamera</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Upload className="w-3.5 h-3.5" />
-                        <span>Pilih Foto</span>
-                      </button>
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                        <strong>Syarat Foto Layak:</strong> Jelas (tidak buram), tidak terpotong, kertas rata (tidak terlipat), pencahayaan cukup tanpa bayangan/benda menutup, dan diambil tegak lurus dari atas.
+                      </p>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          accept="image/*,application/pdf"
+                          onChange={handleFileChosen}
+                          className="hidden"
+                        />
+                        <input
+                          ref={cameraInputRef}
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          onChange={handleFileChosen}
+                          className="hidden"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => cameraInputRef.current?.click()}
+                          className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Camera className="w-3.5 h-3.5" />
+                          <span>Kamera</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => fileInputRef.current?.click()}
+                          className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>Pilih Foto</span>
+                        </button>
+                      </div>
                     </div>
+                    <label className="inline-flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer select-none pt-1 border-t border-slate-200/70 dark:border-slate-700/70 w-full">
+                      <input
+                        type="checkbox"
+                        checked={enhanceForAi}
+                        onChange={(e) => setEnhanceForAi(e.target.checked)}
+                        className="w-3.5 h-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <SlidersHorizontal className="w-3 h-3 text-indigo-500 shrink-0" />
+                      <span>
+                        Optimasi kontras ringan otomatis jika foto redup (hanya untuk pembacaan AI; <strong>foto asli tetap utuh</strong>).
+                      </span>
+                    </label>
                   </div>
 
                   {/* Photo Rejection Banner */}
@@ -3061,25 +4125,78 @@ export default function OfflineGrader() {
             </div>
           </div>
 
-          {/* TAHAP 4: HASIL KOREKSI, POTONGAN FOTO BUKTI & VERIFIKASI KETAT GURU */}
+          {/* TAHAP 4: HASIL KOREKSI, POTONGAN FOTO BUKTI & VERIFIKASI GURU */}
           {gradingResult && (
-            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-2xs overflow-hidden">
+            <div
+              ref={resultsSectionRef}
+              className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-2xs overflow-hidden"
+            >
               <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-800/40">
                 <div className="flex items-center gap-2.5">
                   <span className="w-6 h-6 rounded-lg bg-indigo-600 text-white text-xs font-bold flex items-center justify-center tabular-nums">
                     4
                   </span>
                   <div>
-                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                      Hasil Koreksi & Verifikasi: {resolvedStudentName}
-                    </h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                        Hasil Koreksi & Verifikasi: {resolvedStudentName}
+                      </h2>
+                      {editingHistoryId && (
+                        <span className="px-2 py-0.5 rounded-md bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold">
+                          Mode Edit Data Tersimpan
+                        </span>
+                      )}
+                      {lastImageEnhanced && (
+                        <span className="px-2 py-0.5 rounded-md bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[10px] font-semibold">
+                          Kontras AI Dioptimalkan
+                        </span>
+                      )}
+                    </div>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
                       {effectiveSubject} • {CATEGORY_LABELS[assessmentCategory]} • {assessmentDate}
+                      {gradingResult.layoutColumns && gradingResult.layoutColumns > 1
+                        ? ` • Terdeteksi ${gradingResult.layoutColumns} kolom`
+                        : ''}
                     </p>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {(orientedPhotoDataUrl || editingOriginalPhotoUrl || previewUrl) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setZoomImage({
+                          url: orientedPhotoDataUrl || editingOriginalPhotoUrl || previewUrl,
+                          title: `Foto Asli Lembar Jawaban — ${resolvedStudentName}`,
+                          rotatedDeg: orientedPhotoDataUrl || editingOriginalPhotoUrl ? 0 : rotationDeg
+                        })
+                      }
+                      className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <ImageIcon className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                      <span>Foto Asli</span>
+                    </button>
+                  )}
+
+                  {unverifiedItems.length > 0 && selectedFile && selectedFile.type !== 'application/pdf' && (
+                    <button
+                      type="button"
+                      disabled={isRechecking}
+                      onClick={() =>
+                        handleRecheckItems(
+                          unverifiedItems.map((u) => u.number),
+                          { isBackground: false, forceOverwriteVerified: true }
+                        )
+                      }
+                      className="px-3 py-2 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-100 disabled:opacity-55 text-xs font-bold text-amber-800 dark:text-amber-200 flex items-center gap-1.5 cursor-pointer"
+                      title="Baca ulang khusus nomor yang meragukan saja (tanpa scan ulang seluruh lembar)"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isRechecking ? 'animate-spin' : ''}`} />
+                      <span>Cek Ulang Meragukan ({unverifiedItems.length})</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={handleNextStudent}
@@ -3092,32 +4209,100 @@ export default function OfflineGrader() {
               </div>
 
               <div className="p-4 sm:p-5 space-y-4">
-                {/* Summary Score Strip */}
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 tabular-nums">
-                  <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-center">
-                    <span className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 block">Nilai Akhir</span>
-                    <span className="text-2xl font-black text-indigo-700 dark:text-indigo-300">
-                      {gradingResult.scoreScale100}
+                {/* Summary Score Strip (6 tiles incl. Ganda + manual score override) */}
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 tabular-nums">
+                  <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-center relative">
+                    <div className="flex items-center justify-center gap-1">
+                      <span className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400">
+                        Nilai Akhir
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setEditingScoreInline((prev) => !prev)}
+                        className="p-0.5 rounded text-indigo-500 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 cursor-pointer"
+                        title="Ubah nilai akhir secara manual"
+                      >
+                        <Edit3 className="w-3 h-3" />
+                      </button>
+                    </div>
+                    {editingScoreInline ? (
+                      <div className="mt-1 flex items-center justify-center gap-1">
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          step={0.01}
+                          value={manualScoreOverride === '' ? String(gradingResult.scoreScale100) : manualScoreOverride}
+                          onChange={(e) => handleManualScoreOverrideChange(e.target.value)}
+                          placeholder={String(gradingResult.computedScoreScale100 ?? gradingResult.scoreScale100)}
+                          className="w-16 px-1.5 py-0.5 text-center text-sm font-black rounded-lg bg-white dark:bg-slate-900 border border-indigo-400 text-indigo-700 dark:text-indigo-200 outline-none"
+                        />
+                        {manualScoreOverride !== '' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handleManualScoreOverrideChange('');
+                              setEditingScoreInline(false);
+                            }}
+                            className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+                            title="Kembalikan ke rumus otomatis"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="text-2xl font-black text-indigo-700 dark:text-indigo-300 block">
+                        {formatGraderScoreId(gradingResult.scoreScale100)}
+                      </span>
+                    )}
+                    <span className="text-[9.5px] text-indigo-600/80 dark:text-indigo-300/80 block mt-0.5">
+                      {gradingResult.manualScoreOverridden
+                        ? `Manual (rumus: ${formatGraderScoreId(gradingResult.computedScoreScale100)})`
+                        : gradingResult.usesEqualWeights
+                          ? `${gradingResult.correctCount} ÷ ${gradingResult.totalQuestions} × 100`
+                          : `${formatGraderScoreId(gradingResult.totalEarnedPoints)} / ${formatGraderScoreId(gradingResult.totalMaxPoints)} poin`}
                     </span>
                   </div>
+
                   <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-center">
                     <span className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400 block">Benar</span>
                     <span className="text-xl font-bold text-emerald-700 dark:text-emerald-300">
                       {gradingResult.correctCount}
                     </span>
+                    <span className="text-[10px] text-emerald-600/75 dark:text-emerald-400/75 block">
+                      dari {gradingResult.totalQuestions} soal
+                    </span>
                   </div>
+
                   <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-center">
                     <span className="text-[11px] font-bold text-rose-600 dark:text-rose-400 block">Salah</span>
                     <span className="text-xl font-bold text-rose-700 dark:text-rose-300">
                       {gradingResult.wrongCount}
                     </span>
+                    <span className="text-[10px] text-rose-600/75 dark:text-rose-400/75 block">
+                      termasuk ganda
+                    </span>
                   </div>
+
                   <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-center">
                     <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 block">Kosong</span>
                     <span className="text-xl font-bold text-slate-800 dark:text-white">
                       {gradingResult.unansweredCount}
                     </span>
+                    <span className="text-[10px] text-slate-400 block">0 poin</span>
                   </div>
+
+                  <div className="p-3 rounded-xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200/80 dark:border-rose-800/70 text-center">
+                    <span className="text-[11px] font-bold text-rose-600 dark:text-rose-400 block">Ganda</span>
+                    <span className="text-xl font-bold text-rose-700 dark:text-rose-300">
+                      {gradingResult.doubleCount || 0}
+                    </span>
+                    <span className="text-[10px] text-rose-500/80 block">
+                      ralat: {gradingResult.cancelledCount || 0}
+                    </span>
+                  </div>
+
                   <div
                     className={`p-3 rounded-xl border text-center ${
                       unverifiedItems.length > 0
@@ -3143,8 +4328,43 @@ export default function OfflineGrader() {
                     >
                       {unverifiedItems.length}
                     </span>
+                    <span className="text-[10px] text-slate-500 dark:text-slate-400 block">
+                      {unverifiedItems.length > 0 ? 'wajib cek guru' : 'semua aman'}
+                    </span>
                   </div>
                 </div>
+
+                {/* Live non-blocking background recheck indicator */}
+                {isRechecking && (
+                  <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 flex items-center gap-2.5 text-xs font-semibold text-indigo-800 dark:text-indigo-200">
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0 text-indigo-600 dark:text-indigo-400" />
+                    <span>
+                      {recheckStatusText || 'Memverifikasi ulang nomor meragukan...'} Jawaban yang sudah jelas tetap bisa langsung diperiksa atau diedit.
+                    </span>
+                  </div>
+                )}
+
+                {/* Duplicate question number alert */}
+                {duplicateQuestionNumbers.length > 0 && (
+                  <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-700 flex items-center gap-2 text-xs font-bold text-rose-800 dark:text-rose-200">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
+                    <span>
+                      Nomor soal duplikat terdeteksi: {duplicateQuestionNumbers.map((n) => `No. ${n}`).join(', ')}. Ubah nomor soal pada kolom No agar setiap nomor unik sebelum disimpan.
+                    </span>
+                  </div>
+                )}
+
+                {/* Duplicate-free update notice */}
+                {matchingExistingHistory && (
+                  <div className="p-3 rounded-xl bg-indigo-50/80 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 flex items-start gap-2 text-xs text-indigo-900 dark:text-indigo-200">
+                    <History className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
+                    <span>
+                      Data penilaian yang sama untuk <strong>{resolvedStudentName}</strong> sudah ada (nilai sebelumnya:{' '}
+                      <strong>{formatGraderScoreId(matchingExistingHistory.scoreScale100)}</strong>). Menyimpan sekarang akan{' '}
+                      <strong>memperbarui data lama tanpa membuat duplikasi nilai</strong> dan mencatat riwayat perubahan.
+                    </span>
+                  </div>
+                )}
 
                 {/* Quality & Verification Status Banner */}
                 {unverifiedItems.length > 0 ? (
@@ -3152,11 +4372,11 @@ export default function OfflineGrader() {
                     <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
                     <div>
                       <p className="font-bold">
-                        Finalisasi Ditahan: {unverifiedItems.length} soal wajib diverifikasi guru terlebih dahulu (
-                        {unverifiedItems.map((u) => `No. ${u.number}`).join(', ')})
+                        Perlu Verifikasi Guru ({unverifiedItems.length} soal):{' '}
+                        {unverifiedItems.map((u) => `No. ${u.number}`).join(', ')}
                       </p>
                       <p className="text-[11px] mt-0.5 opacity-90">
-                        Sistem tidak menebak jawaban ganda atau tanda meragukan. Periksa potongan foto bukti pada baris yang ditandai, pilih jawaban akhir yang sah, lalu simpan.
+                        Sistem tidak menebak tanda yang meragukan, coretan pembatalan tidak pasti, atau dua pembacaan yang berbeda. Periksa bukti foto lalu pilih jawaban akhir (A–E, Kosong, atau konfirmasi Ganda) sebelum menyimpan.
                       </p>
                     </div>
                   </div>
@@ -3164,185 +4384,386 @@ export default function OfflineGrader() {
                   <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex items-center gap-2 text-xs font-semibold text-emerald-800 dark:text-emerald-300">
                     <CheckCircle2 className="w-4 h-4 shrink-0" />
                     <span>
-                      Seluruh butir jawaban telah terverifikasi ({gradingResult.qualityFeedback}). Centang persetujuan di bawah untuk menyimpan nilai ke database.
+                      Seluruh butir jawaban telah diperiksa ({gradingResult.qualityFeedback}). Anda tetap dapat mengedit nomor, jawaban, status, atau nilai akhir kapan saja.
                     </span>
                   </div>
                 )}
 
-                {/* Per-Number Table with Cropped Photo Proof & Verification Controls */}
+                {/* Quick Filter Tabs */}
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 font-semibold mr-1">
+                    <Filter className="w-3.5 h-3.5" />
+                    Filter:
+                  </span>
+                  {(
+                    [
+                      { id: 'all', label: `Semua (${gradingResult.items.length})` },
+                      { id: 'verify', label: `Perlu Verifikasi (${unverifiedItems.length})` },
+                      { id: 'double', label: `Ganda (${gradingResult.doubleCount || 0})` },
+                      { id: 'cancelled', label: `Dibatalkan/Ralat (${gradingResult.cancelledCount || 0})` },
+                      { id: 'wrong', label: `Salah (${gradingResult.wrongCount})` },
+                      { id: 'empty', label: `Kosong (${gradingResult.unansweredCount})` }
+                    ] as const
+                  ).map((tab) => {
+                    const active = resultFilter === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setResultFilter(tab.id)}
+                        className={`px-2.5 py-1 rounded-lg font-bold border transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-indigo-600 text-white border-indigo-600'
+                            : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Compact 6-Column Results & Manual Verification Table */}
                 <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
                       <tr className="bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
-                        <th className="px-3 py-2.5 font-bold text-center w-11">No</th>
-                        <th className="px-3 py-2.5 font-bold w-36">Potongan Bukti</th>
-                        <th className="px-3 py-2.5 font-bold text-center w-16">Kunci</th>
-                        <th className="px-3 py-2.5 font-bold">Deteksi & Koreksi Jawaban</th>
-                        <th className="px-3 py-2.5 font-bold text-center w-28">Status & Poin</th>
+                        <th className="px-2.5 py-2.5 font-bold text-center w-16">No. Soal</th>
+                        <th className="px-2.5 py-2.5 font-bold min-w-[165px]">Jawaban Terdeteksi</th>
+                        <th className="px-2.5 py-2.5 font-bold w-36">Status Jawaban</th>
+                        <th className="px-2.5 py-2.5 font-bold min-w-[205px]">Jawaban Akhir</th>
+                        <th className="px-2.5 py-2.5 font-bold text-center w-28">Hasil Penilaian</th>
+                        <th className="px-2.5 py-2.5 font-bold min-w-[140px]">Keyakinan AI</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {gradingResult.items.map((item, idx) => {
-                        const rowNeedsAttention =
-                          (item.needsVerification && !item.verifiedByTeacher) ||
-                          item.detectedAnswer === 'GANDA' ||
-                          item.detectedAnswer === 'TIDAK_JELAS';
+                      {filteredResultItems.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="px-4 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                            Tidak ada nomor soal pada filter ini.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredResultItems.map(({ item, idx }) => {
+                          const rowNeedsAttention = isItemPendingVerification(item);
+                          const isDupNum = duplicateQuestionNumbers.includes(Number(item.number));
+                          const dispStatus = resolveDisplayAnswerStatus(item);
+                          const confPct =
+                            typeof item.confidencePercent === 'number'
+                              ? item.confidencePercent
+                              : item.confidence === 'high'
+                                ? 92
+                                : item.confidence === 'medium'
+                                  ? 72
+                                  : 45;
+                          const confLabel =
+                            confPct >= 82 ? 'Tinggi' : confPct >= 60 ? 'Sedang' : 'Rendah';
+                          const confBarColor =
+                            confPct >= 82
+                              ? 'bg-emerald-500'
+                              : confPct >= 60
+                                ? 'bg-amber-500'
+                                : 'bg-rose-500';
+                          const isRowRechecking = isRechecking && recheckingNumber === item.number;
 
-                        return (
-                          <tr
-                            key={item.number}
-                            className={
-                              rowNeedsAttention
-                                ? 'bg-amber-50/70 dark:bg-amber-950/25'
-                                : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
-                            }
-                          >
-                            <td className="px-3 py-3 text-center font-bold text-slate-700 dark:text-slate-200 tabular-nums align-top">
-                              {item.number}
-                            </td>
-
-                            {/* Cropped Evidence Thumbnail */}
-                            <td className="px-3 py-3 align-top">
-                              {item.evidenceCropUrl ? (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setZoomImage({
-                                      url: item.evidenceCropUrl!,
-                                      title: `Bukti Potongan Foto — Soal No. ${item.number} (${resolvedStudentName})`
-                                    })
-                                  }
-                                  className="group relative block rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 w-32 h-14 cursor-zoom-in"
-                                  title="Klik untuk memperbesar potongan foto"
-                                >
-                                  <img
-                                    src={item.evidenceCropUrl}
-                                    alt={`Bukti No. ${item.number}`}
-                                    className="w-full h-full object-cover"
-                                  />
-                                  <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-slate-900/75 text-white text-[9px] font-bold opacity-85 group-hover:opacity-100">
-                                    Zoom
-                                  </span>
-                                </button>
-                              ) : (
-                                <div className="w-32 h-12 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 flex items-center justify-center text-[10px] text-slate-400">
-                                  Tidak ada crop
-                                </div>
-                              )}
-                            </td>
-
-                            <td className="px-3 py-3 text-center align-top">
-                              <span className="inline-block px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 font-bold text-slate-800 dark:text-slate-200">
-                                {item.correctAnswer}
-                              </span>
-                            </td>
-
-                            <td className="px-3 py-3 space-y-2 align-top">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                {renderDetectionBadge(item)}
-                                {item.needsVerification && item.verifiedByTeacher && (
-                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold">
-                                    <ShieldCheck className="w-3 h-3" />
-                                    Diverifikasi Guru
+                          return (
+                            <tr
+                              key={`${idx}_${item.number}`}
+                              className={
+                                isDupNum
+                                  ? 'bg-rose-50/70 dark:bg-rose-950/25'
+                                  : rowNeedsAttention
+                                    ? 'bg-amber-50/70 dark:bg-amber-950/25'
+                                    : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
+                              }
+                            >
+                              {/* 1. Nomor Soal (editable + printedNumber mismatch/shift flag) */}
+                              <td className="px-2.5 py-2.5 text-center align-top tabular-nums">
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={200}
+                                  value={item.number}
+                                  onChange={(e) => handleEditItemNumber(idx, e.target.value)}
+                                  className={`w-12 px-1 py-1 text-center rounded-lg font-extrabold border text-xs outline-none focus:ring-1 focus:ring-indigo-500 ${
+                                    isDupNum || item.numberMismatch
+                                      ? 'bg-rose-100/80 dark:bg-rose-950/60 border-rose-400 text-rose-800 dark:text-rose-200'
+                                      : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-white'
+                                  }`}
+                                  title="Klik untuk memperbaiki nomor soal jika salah baca"
+                                />
+                                {item.numberMismatch && (
+                                  <span className="block mt-1 text-[9.5px] font-bold text-amber-700 dark:text-amber-300 leading-tight">
+                                    Cetak: {item.printedNumber ?? '?'}
                                   </span>
                                 )}
-                              </div>
+                                {item.shiftWarning && (
+                                  <span
+                                    className="block mt-0.5 text-[9px] font-bold text-rose-600 dark:text-rose-400 leading-tight"
+                                    title={item.shiftWarning}
+                                  >
+                                    Cek posisi!
+                                  </span>
+                                )}
+                              </td>
 
-                              <p className="text-[11px] text-slate-700 dark:text-slate-300 font-medium">
-                                Teramati: <span className="italic">{item.rawMarksObserved}</span>
-                              </p>
-
-                              {item.type === 'multiple_choice' ? (
-                                <div className="flex flex-wrap items-center gap-1">
-                                  {OPTION_LETTERS.map((opt) => {
-                                    const selected = item.detectedAnswer === opt;
-                                    return (
-                                      <button
-                                        key={opt}
-                                        type="button"
-                                        onClick={() => handleTeacherSelectOption(idx, opt)}
-                                        className={`w-7 h-7 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
-                                          selected
-                                            ? 'bg-indigo-600 text-white border-indigo-600'
-                                            : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
-                                        }`}
-                                      >
-                                        {opt}
-                                      </button>
-                                    );
-                                  })}
+                              {/* 2. Jawaban Terdeteksi & Potongan Bukti */}
+                              <td className="px-2.5 py-2.5 align-top space-y-1.5">
+                                {item.evidenceCropUrl ? (
                                   <button
                                     type="button"
-                                    onClick={() => handleTeacherSelectOption(idx, 'KOSONG')}
-                                    className={`px-2 h-7 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
-                                      item.detectedAnswer === 'KOSONG'
-                                        ? 'bg-slate-700 text-white border-slate-700'
-                                        : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100'
-                                    }`}
+                                    onClick={() =>
+                                      setZoomImage({
+                                        url: item.evidenceCropUrl!,
+                                        title: `Bukti Foto Asli — Soal No. ${item.number} (${resolvedStudentName})`
+                                      })
+                                    }
+                                    className="group relative block rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 w-36 h-12 cursor-zoom-in"
+                                    title="Klik untuk memperbesar potongan foto asli"
                                   >
-                                    Kosong
+                                    <img
+                                      src={item.evidenceCropUrl}
+                                      alt={`Bukti No. ${item.number}`}
+                                      className="w-full h-full object-cover"
+                                    />
+                                    <span className="absolute bottom-0.5 right-0.5 px-1.5 py-0.5 rounded bg-slate-900/75 text-white text-[9px] font-bold opacity-85 group-hover:opacity-100">
+                                      Zoom
+                                    </span>
                                   </button>
-                                  {rowNeedsAttention && (
+                                ) : (
+                                  <div className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                                    AI: {item.initialDetectedAnswer || item.detectedAnswer || '-'}
+                                  </div>
+                                )}
+
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {Array.isArray(item.activeMarks) && item.activeMarks.length > 0 && (
+                                    <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-[10px] font-bold">
+                                      X aktif: {item.activeMarks.join(', ')}
+                                    </span>
+                                  )}
+                                  {Array.isArray(item.cancelledMarks) && item.cancelledMarks.length > 0 && (
+                                    <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-300 dark:border-slate-700 text-[10px] font-semibold line-through">
+                                      Batal: {item.cancelledMarks.join(', ')}
+                                    </span>
+                                  )}
+                                </div>
+                                {item.rawMarksObserved && (
+                                  <p className="text-[10.5px] text-slate-500 dark:text-slate-400 leading-snug line-clamp-2" title={item.rawMarksObserved}>
+                                    {item.rawMarksObserved}
+                                  </p>
+                                )}
+                              </td>
+
+                              {/* 3. Status Jawaban (exact label + manual dropdown) */}
+                              <td className="px-2.5 py-2.5 align-top space-y-1.5">
+                                <div>{renderDetectionBadge(item)}</div>
+                                <select
+                                  value={dispStatus}
+                                  onChange={(e) =>
+                                    handleChangeItemStatus(idx, e.target.value as DisplayAnswerStatus)
+                                  }
+                                  className="w-full px-1.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10.5px] font-semibold text-slate-700 dark:text-slate-200 outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer"
+                                  title="Ubah status jawaban secara manual"
+                                >
+                                  {MANUAL_STATUS_OPTIONS.map((st) => (
+                                    <option key={st} value={st}>
+                                      {st}
+                                    </option>
+                                  ))}
+                                </select>
+                                {item.verifiedByTeacher && (
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
+                                    <ShieldCheck className="w-3 h-3 shrink-0" />
+                                    Dicek guru
+                                  </span>
+                                )}
+                              </td>
+
+                              {/* 4. Jawaban Akhir (A–E / Kosong / Ganda + Kunci) */}
+                              <td className="px-2.5 py-2.5 align-top space-y-1.5">
+                                <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                                  <span className="text-slate-500 dark:text-slate-400">
+                                    Kunci:{' '}
+                                    <strong className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100">
+                                      {item.correctAnswer}
+                                    </strong>
+                                  </span>
+                                  <span className="font-bold text-indigo-700 dark:text-indigo-300">
+                                    Akhir: {item.detectedAnswer || '-'}
+                                  </span>
+                                </div>
+
+                                {item.type === 'multiple_choice' ? (
+                                  <div className="flex flex-wrap items-center gap-1">
+                                    {OPTION_LETTERS.map((opt) => {
+                                      const selected = item.detectedAnswer === opt;
+                                      return (
+                                        <button
+                                          key={opt}
+                                          type="button"
+                                          onClick={() => handleTeacherSelectOption(idx, opt)}
+                                          className={`w-6.5 h-6.5 rounded-md text-[11px] font-bold border transition-colors cursor-pointer ${
+                                            selected
+                                              ? 'bg-indigo-600 text-white border-indigo-600'
+                                              : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+                                          }`}
+                                        >
+                                          {opt}
+                                        </button>
+                                      );
+                                    })}
                                     <button
                                       type="button"
-                                      onClick={() => handleVerifyItem(idx)}
-                                      className="ml-1 px-2.5 h-7 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold cursor-pointer"
+                                      onClick={() => handleTeacherSelectOption(idx, 'KOSONG')}
+                                      className={`px-1.5 h-6.5 rounded-md text-[10px] font-bold border transition-colors cursor-pointer ${
+                                        item.detectedAnswer === 'KOSONG'
+                                          ? 'bg-slate-700 text-white border-slate-700'
+                                          : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100'
+                                      }`}
                                     >
-                                      Setujui
+                                      Kosong
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleTeacherSelectOption(idx, 'GANDA')}
+                                      className={`px-1.5 h-6.5 rounded-md text-[10px] font-bold border transition-colors cursor-pointer ${
+                                        item.detectedAnswer === 'GANDA'
+                                          ? 'bg-rose-600 text-white border-rose-600'
+                                          : 'bg-white dark:bg-slate-800 text-rose-600 dark:text-rose-300 border-rose-200 dark:border-rose-800 hover:bg-rose-50'
+                                      }`}
+                                      title="Konfirmasi jawaban ganda (0 poin, bukan benar)"
+                                    >
+                                      Ganda
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <input
+                                    type="text"
+                                    value={item.detectedAnswer}
+                                    onChange={(e) => handleEditEssayAnswer(idx, e.target.value)}
+                                    className="px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold text-slate-800 dark:text-white w-full outline-none focus:ring-1 focus:ring-indigo-500 text-xs"
+                                  />
+                                )}
+
+                                {item.feedback && (
+                                  <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
+                                    {item.feedback}
+                                  </p>
+                                )}
+                              </td>
+
+                              {/* 5. Hasil Penilaian (Benar/Salah + poin + tombol Setujui) */}
+                              <td className="px-2.5 py-2.5 text-center space-y-1.5 align-top tabular-nums">
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleItemCorrect(idx)}
+                                  className={`w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition-colors ${
+                                    rowNeedsAttention
+                                      ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 border-amber-300 dark:border-amber-700'
+                                      : item.isCorrect
+                                        ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                        : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                                  }`}
+                                >
+                                  {rowNeedsAttention ? (
+                                    <>
+                                      <AlertCircle className="w-3 h-3" />
+                                      <span>Cek</span>
+                                    </>
+                                  ) : item.isCorrect ? (
+                                    <>
+                                      <CheckCircle2 className="w-3 h-3" />
+                                      <span>Benar</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <XCircle className="w-3 h-3" />
+                                      <span>{item.detectedAnswer === 'KOSONG' ? 'Kosong' : item.detectedAnswer === 'GANDA' ? 'Ganda' : 'Salah'}</span>
+                                    </>
+                                  )}
+                                </button>
+
+                                <div className="inline-flex items-center gap-1 justify-center">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={item.maxPoints}
+                                    step={0.5}
+                                    value={item.earnedPoints}
+                                    onChange={(e) => handleEditItemPoints(idx, e.target.value)}
+                                    className="w-12 px-1 py-0.5 text-center bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md font-bold text-slate-800 dark:text-white text-[11px]"
+                                  />
+                                  <span className="text-[10px] text-slate-400">/{formatGraderScoreId(item.maxPoints)}</span>
+                                </div>
+
+                                {rowNeedsAttention && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleVerifyItem(idx)}
+                                    className="w-full px-2 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold cursor-pointer"
+                                  >
+                                    {item.detectedAnswer === 'GANDA' ? 'Konfirmasi Ganda' : 'Setujui'}
+                                  </button>
+                                )}
+                              </td>
+
+                              {/* 6. Tingkat Keyakinan AI + perbandingan cek ulang + tombol cek ulang per baris */}
+                              <td className="px-2.5 py-2.5 align-top space-y-1.5 tabular-nums">
+                                <div className="flex items-center justify-between gap-1 text-[10.5px]">
+                                  <span className="font-bold text-slate-700 dark:text-slate-200">
+                                    {confLabel} ({confPct}%)
+                                  </span>
+                                  {selectedFile && selectedFile.type !== 'application/pdf' && (
+                                    <button
+                                      type="button"
+                                      disabled={isRechecking}
+                                      onClick={() =>
+                                        handleRecheckItems([item.number], {
+                                          isBackground: false,
+                                          forceOverwriteVerified: true,
+                                          singleRowNumber: item.number
+                                        })
+                                      }
+                                      className="p-1 rounded-md text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 disabled:opacity-40 cursor-pointer"
+                                      title={`Baca ulang khusus No. ${item.number}`}
+                                    >
+                                      <RefreshCw className={`w-3 h-3 ${isRowRechecking ? 'animate-spin text-indigo-600' : ''}`} />
                                     </button>
                                   )}
                                 </div>
-                              ) : (
-                                <input
-                                  type="text"
-                                  value={item.detectedAnswer}
-                                  onChange={(e) => handleEditEssayAnswer(idx, e.target.value)}
-                                  className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold text-slate-800 dark:text-white w-full outline-none focus:ring-1 focus:ring-indigo-500"
-                                />
-                              )}
-
-                              <p className="text-[11px] text-slate-500 dark:text-slate-400">{item.feedback}</p>
-                            </td>
-
-                            <td className="px-3 py-3 text-center space-y-2 align-top tabular-nums">
-                              <button
-                                type="button"
-                                onClick={() => handleToggleItemCorrect(idx)}
-                                className={`w-full inline-flex items-center justify-center gap-1 px-2.5 py-1 rounded-lg font-bold border cursor-pointer transition-colors ${
-                                  item.isCorrect
-                                    ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                                    : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
-                                }`}
-                              >
-                                {item.isCorrect ? (
-                                  <>
-                                    <CheckCircle2 className="w-3.5 h-3.5" />
-                                    <span>Benar</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <XCircle className="w-3.5 h-3.5" />
-                                    <span>Salah</span>
-                                  </>
+                                <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                                  <div
+                                    className={`h-full rounded-full transition-all ${confBarColor}`}
+                                    style={{ width: `${Math.min(99, Math.max(8, confPct))}%` }}
+                                  />
+                                </div>
+                                {item.rechecked && (
+                                  <span
+                                    className={`inline-block text-[9.5px] font-bold px-1.5 py-0.5 rounded ${
+                                      item.recheckDisagreed
+                                        ? 'bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300'
+                                        : 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                                    }`}
+                                  >
+                                    {item.recheckDisagreed ? '2 baca berbeda' : '2 baca konsisten'}
+                                  </span>
                                 )}
-                              </button>
-
-                              <div className="inline-flex items-center gap-1 justify-center">
-                                <input
-                                  type="number"
-                                  min={0}
-                                  max={item.maxPoints}
-                                  step={0.5}
-                                  value={item.earnedPoints}
-                                  onChange={(e) => handleEditItemPoints(idx, e.target.value)}
-                                  className="w-12 px-1 py-1 text-center bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg font-bold text-slate-800 dark:text-white"
-                                />
-                                <span className="text-[10px] text-slate-400">/{item.maxPoints}</span>
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
+                                {item.recheckNote && (
+                                  <p className="text-[9.5px] text-amber-700 dark:text-amber-300 leading-snug">
+                                    {item.recheckNote}
+                                  </p>
+                                )}
+                                {item.shiftWarning && (
+                                  <p className="text-[9.5px] text-rose-600 dark:text-rose-400 leading-snug">
+                                    {item.shiftWarning}
+                                  </p>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
                     </tbody>
                   </table>
                 </div>
@@ -3353,17 +4774,18 @@ export default function OfflineGrader() {
                     <input
                       type="checkbox"
                       checked={teacherApprovedFinal}
-                      disabled={unverifiedItems.length > 0}
+                      disabled={unverifiedItems.length > 0 || duplicateQuestionNumbers.length > 0}
                       onChange={(e) => setTeacherApprovedFinal(e.target.checked)}
                       className="mt-0.5 w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 disabled:opacity-40"
                     />
                     <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 leading-relaxed">
-                      Saya telah memeriksa hasil koreksi serta potongan foto bukti untuk{' '}
+                      Saya telah memeriksa hasil koreksi serta bukti foto untuk{' '}
                       <strong>{resolvedStudentName}</strong> dan menyetujui nilai akhir{' '}
                       <strong className="text-indigo-600 dark:text-indigo-400 tabular-nums">
-                        {gradingResult.scoreScale100}
+                        {formatGraderScoreId(gradingResult.scoreScale100)}
                       </strong>{' '}
-                      untuk dimasukkan ke kolom <strong>{CATEGORY_LABELS[assessmentCategory]}</strong> mata pelajaran{' '}
+                      untuk {matchingExistingHistory ? 'memperbarui' : 'dimasukkan ke'} kolom{' '}
+                      <strong>{CATEGORY_LABELS[assessmentCategory]}</strong> mata pelajaran{' '}
                       <strong>{effectiveSubject}</strong> ({assessmentDate}).
                     </span>
                   </label>
@@ -3395,9 +4817,11 @@ export default function OfflineGrader() {
                       <span>
                         {savingGrade
                           ? 'Menyimpan Nilai & Foto Asli...'
-                          : gradeJustSavedForStudent
-                            ? 'Tersimpan — Simpan Ulang'
-                            : `Simpan Nilai ke ${CATEGORY_OPTIONS.find((c) => c.value === assessmentCategory)?.shortLabel}`}
+                          : matchingExistingHistory
+                            ? `Perbarui Nilai ${CATEGORY_OPTIONS.find((c) => c.value === assessmentCategory)?.shortLabel}`
+                            : gradeJustSavedForStudent
+                              ? 'Tersimpan — Perbarui Nilai'
+                              : `Simpan Nilai ke ${CATEGORY_OPTIONS.find((c) => c.value === assessmentCategory)?.shortLabel}`}
                       </span>
                     </button>
                   </div>
@@ -3450,59 +4874,81 @@ export default function OfflineGrader() {
                   </td>
                 </tr>
               ) : (
-                historyRecords.map((rec) => (
-                  <tr key={rec.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
-                    <td className="px-5 py-3.5 text-xs font-semibold text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap">
-                      {rec.assessmentDate || (rec.gradedAtIso ? rec.gradedAtIso.slice(0, 10) : '-')}
-                    </td>
-                    <td className="px-5 py-3.5">
-                      <p className="font-bold text-slate-800 dark:text-white">{rec.studentName}</p>
-                      <p className="text-[11px] text-slate-400">
-                        {rec.studentAbsen ? `No. Absen ${rec.studentAbsen}` : 'Siswa'} • Verifikasi:{' '}
-                        {rec.verifiedBy || rec.gradedBy}
-                      </p>
-                    </td>
-                    <td className="px-5 py-3.5">
-                      <p className="font-semibold text-slate-700 dark:text-slate-200">{rec.subject}</p>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {CATEGORY_LABELS[rec.assessmentCategory] || rec.assessmentCategory} • {rec.title}
-                      </p>
-                    </td>
-                    <td className="px-5 py-3.5 text-center font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
-                      {rec.correctCount} / {rec.totalQuestions}
-                    </td>
-                    <td className="px-5 py-3.5 text-center tabular-nums">
-                      <span
-                        className={`inline-block px-2.5 py-1 rounded-lg font-bold text-xs ${
-                          rec.scoreScale100 >= 75
-                            ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
-                            : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
-                        }`}
-                      >
-                        {rec.scoreScale100}
-                      </span>
-                    </td>
-                    <td className="px-5 py-3.5 text-right space-x-1 whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => setDetailModalRecord(rec)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 rounded-lg cursor-pointer"
-                        title="Lihat foto asli & rincian koreksi"
-                      >
-                        <Eye className="w-3.5 h-3.5" />
-                        <span>Bukti</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteHistory(rec.id)}
-                        className="p-1.5 text-slate-400 hover:text-rose-500 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer align-middle"
-                        title="Hapus riwayat koreksi"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                historyRecords.map((rec) => {
+                  const revCount = Array.isArray(rec.revisionHistory) ? rec.revisionHistory.length : 0;
+                  return (
+                    <tr key={rec.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
+                      <td className="px-5 py-3.5 text-xs font-semibold text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap">
+                        {rec.assessmentDate || (rec.gradedAtIso ? rec.gradedAtIso.slice(0, 10) : '-')}
+                      </td>
+                      <td className="px-5 py-3.5">
+                        <div className="flex items-center gap-1.5">
+                          <p className="font-bold text-slate-800 dark:text-white">{rec.studentName}</p>
+                          {revCount > 1 && (
+                            <span
+                              className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300 text-[9.5px] font-bold"
+                              title={`Memiliki ${revCount} catatan riwayat perubahan`}
+                            >
+                              Rev {revCount}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-400">
+                          {rec.studentAbsen ? `No. Absen ${rec.studentAbsen}` : 'Siswa'} • Verifikasi:{' '}
+                          {rec.verifiedBy || rec.gradedBy}
+                        </p>
+                      </td>
+                      <td className="px-5 py-3.5">
+                        <p className="font-semibold text-slate-700 dark:text-slate-200">{rec.subject}</p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {CATEGORY_LABELS[rec.assessmentCategory] || rec.assessmentCategory} • {rec.title}
+                        </p>
+                      </td>
+                      <td className="px-5 py-3.5 text-center font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
+                        {rec.correctCount} / {rec.totalQuestions}
+                      </td>
+                      <td className="px-5 py-3.5 text-center tabular-nums">
+                        <span
+                          className={`inline-block px-2.5 py-1 rounded-lg font-bold text-xs ${
+                            rec.scoreScale100 >= 75
+                              ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                          }`}
+                        >
+                          {formatGraderScoreId(rec.scoreScale100)}
+                        </span>
+                      </td>
+                      <td className="px-5 py-3.5 text-right space-x-1 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => handleLoadHistoryForEdit(rec)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 rounded-lg cursor-pointer"
+                          title="Edit ulang hasil koreksi ini tanpa membuat duplikasi nilai"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDetailModalRecord(rec)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 rounded-lg cursor-pointer"
+                          title="Lihat foto asli, rincian koreksi, & riwayat perubahan"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>Bukti</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteHistory(rec.id)}
+                          className="p-1.5 text-slate-400 hover:text-rose-500 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer align-middle"
+                          title="Hapus riwayat koreksi"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -3529,17 +4975,27 @@ export default function OfflineGrader() {
                   {CATEGORY_LABELS[detailModalRecord.assessmentCategory]} •{' '}
                   {detailModalRecord.assessmentDate || '-'} • Nilai:{' '}
                   <strong className="text-indigo-600 dark:text-indigo-400">
-                    {detailModalRecord.scoreScale100}
+                    {formatGraderScoreId(detailModalRecord.scoreScale100)}
                   </strong>
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setDetailModalRecord(null)}
-                className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleLoadHistoryForEdit(detailModalRecord)}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  <span>Edit Ulang</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDetailModalRecord(null)}
+                  className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             <div className="p-5 overflow-y-auto space-y-5">
@@ -3611,21 +5067,61 @@ export default function OfflineGrader() {
                           <div className="text-slate-400">{it.feedback}</div>
                         </td>
                         <td className="px-3 py-2 text-center">
-                          <span
-                            className={`inline-block px-2 py-0.5 rounded font-bold text-[11px] ${
-                              it.isCorrect
-                                ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
-                                : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
-                            }`}
-                          >
-                            {it.isCorrect ? 'Benar' : 'Salah'} ({it.earnedPoints}/{it.maxPoints})
-                          </span>
+                          {renderDetectionBadge(it)}
+                          <div className="text-[10px] text-slate-400 mt-0.5 tabular-nums">
+                            {formatGraderScoreId(it.earnedPoints)}/{formatGraderScoreId(it.maxPoints)}
+                          </div>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
+
+              {/* Riwayat Perubahan Hasil Koreksi */}
+              {Array.isArray(detailModalRecord.revisionHistory) && detailModalRecord.revisionHistory.length > 0 && (
+                <div className="space-y-2">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                    <History className="w-3.5 h-3.5" />
+                    Riwayat Perubahan Hasil Koreksi ({detailModalRecord.revisionHistory.length})
+                  </h4>
+                  <div className="space-y-2">
+                    {[...detailModalRecord.revisionHistory].reverse().map((rev, rIdx) => (
+                      <div
+                        key={`${rev.editedAtIso}_${rIdx}`}
+                        className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs space-y-1"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-slate-800 dark:text-white">
+                            {rev.editedBy} • {rev.reason}
+                          </span>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                            {rev.editedAtIso ? new Date(rev.editedAtIso).toLocaleString('id-ID') : '-'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                          Nilai: <strong>{formatGraderScoreId(rev.previousScore)}</strong> →{' '}
+                          <strong className="text-indigo-600 dark:text-indigo-400">
+                            {formatGraderScoreId(rev.newScore)}
+                          </strong>
+                        </div>
+                        {Array.isArray(rev.changes) && rev.changes.length > 0 && (
+                          <div className="flex flex-wrap gap-1 pt-1">
+                            {rev.changes.map((chg, cIdx) => (
+                              <span
+                                key={cIdx}
+                                className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[10.5px] text-slate-700 dark:text-slate-300"
+                              >
+                                {chg}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>
