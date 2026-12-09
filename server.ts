@@ -2309,7 +2309,7 @@ Jika hari tidak tertera per baris melainkan kolom per hari (tabel matriks), urai
         stage: "response_ready",
         httpStatus: outcome.httpStatus,
         success: Boolean(outcome.payload?.success),
-        errorCode: outcome.payload?.errorCode || null,
+        ...(outcome.payload?.errorCode ? { errorCode: outcome.payload.errorCode } : {}),
         durationMs: Date.now() - startedAt
       })
     );

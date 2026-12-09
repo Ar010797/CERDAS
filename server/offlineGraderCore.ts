@@ -897,27 +897,21 @@ async function generateVisionWithResilientRetry(
   itemCount = 20,
   requestId = "og_local"
 ): Promise<{ response: any; text: string; modelUsed: string; finishReason: string; blockReason: string; candidateCount: number }> {
-  // Primary active models first (gemini-4-hydrogen & gemini-3.1-flash-lite), with automatic
-  // fallback to healthy Gemini 3.x vision pools when primary pools return 429/503.
-  const extraMs = itemCount > 25 ? 7000 : itemCount > 15 ? 3000 : 0;
+  // Gunakan model aktif non-berbayar resmi (@google/genai) dengan batas waktu realistis
+  // agar lembar 25–40 soal tidak terputus di tengah sebelum respons JSON selesai.
+  const isLargeSheet = itemCount > 25;
+  const isMediumSheet = itemCount > 15;
+  const liteTimeoutMs = isLargeSheet ? 28000 : isMediumSheet ? 20000 : 15000;
+  const hydrogenTimeoutMs = isLargeSheet ? 28000 : isMediumSheet ? 22000 : 18000;
+
   const baseSchedule: Array<{ model: string; useLowThinking: boolean; timeoutMs: number }> = hasEssays
     ? [
-        { model: "gemini-4-hydrogen", useLowThinking: true, timeoutMs: 14000 + extraMs },
-        { model: "gemini-3.5-flash", useLowThinking: true, timeoutMs: 19000 + extraMs },
-        { model: "gemini-3.6-flash", useLowThinking: true, timeoutMs: 15000 + extraMs },
-        { model: "gemini-3.1-flash-lite", useLowThinking: false, timeoutMs: 11000 + extraMs },
-        { model: "gemini-3.5-flash-lite", useLowThinking: false, timeoutMs: 16000 + extraMs },
-        { model: "gemini-3.7-flash", useLowThinking: true, timeoutMs: 15000 + extraMs },
-        { model: "gemini-3.8-flash", useLowThinking: true, timeoutMs: 15000 + extraMs }
+        { model: "gemini-4-hydrogen", useLowThinking: true, timeoutMs: hydrogenTimeoutMs + 2000 },
+        { model: "gemini-3.1-flash-lite", useLowThinking: false, timeoutMs: liteTimeoutMs }
       ]
     : [
-        { model: "gemini-3.1-flash-lite", useLowThinking: false, timeoutMs: 8500 + extraMs },
-        { model: "gemini-4-hydrogen", useLowThinking: true, timeoutMs: 11000 + extraMs },
-        { model: "gemini-3.5-flash", useLowThinking: true, timeoutMs: 19000 + extraMs },
-        { model: "gemini-3.5-flash-lite", useLowThinking: false, timeoutMs: 16000 + extraMs },
-        { model: "gemini-3.6-flash", useLowThinking: true, timeoutMs: 15000 + extraMs },
-        { model: "gemini-3.7-flash", useLowThinking: true, timeoutMs: 15000 + extraMs },
-        { model: "gemini-3.8-flash", useLowThinking: true, timeoutMs: 15000 + extraMs }
+        { model: "gemini-3.1-flash-lite", useLowThinking: false, timeoutMs: liteTimeoutMs },
+        { model: "gemini-4-hydrogen", useLowThinking: true, timeoutMs: hydrogenTimeoutMs }
       ];
 
   const now = Date.now();
@@ -926,9 +920,9 @@ async function generateVisionWithResilientRetry(
   const cooledSteps = baseSchedule
     .filter((s) => (modelCooldownUntil.get(s.model) || 0) > now)
     .sort((a, b) => (modelCooldownUntil.get(a.model) || 0) - (modelCooldownUntil.get(b.model) || 0));
-  const firstPass = [...healthySteps, ...cooledSteps.slice(0, 2)];
+  const firstPass = [...healthySteps, ...cooledSteps];
 
-  const overallDeadline = Date.now() + 48000;
+  const overallDeadline = Date.now() + 54000;
   let lastError: any = null;
   const quotaBlockedThisCall = new Set<string>();
   const transient503Models: Array<{ model: string; useLowThinking: boolean; timeoutMs: number }> = [];
@@ -938,7 +932,7 @@ async function generateVisionWithResilientRetry(
     label: string
   ): Promise<any | null> => {
     const effectiveTimeout = Math.min(step.timeoutMs, overallDeadline - Date.now());
-    if (effectiveTimeout < 3500) return null;
+    if (effectiveTimeout < 4000) return null;
 
     const config: Record<string, any> = {
       responseMimeType: "application/json",
@@ -982,7 +976,7 @@ async function generateVisionWithResilientRetry(
       });
 
       const info = extractGeminiResponseInfo(result);
-      logCoreDiag(info.text ? "info" : "warn", requestId, "gemini_response", {
+      logCoreDiag("info", requestId, "gemini_response", {
         label,
         model: step.model,
         durationMs: Date.now() - stepStarted,
@@ -1024,6 +1018,7 @@ async function generateVisionWithResilientRetry(
     } catch (err: any) {
       lastError = err;
       const { status, msgLower, safeMsg } = getErrorCodeAndMsg(err);
+      const isTimeout = msgLower.includes("timeout");
       if (status === 429 || msgLower.includes("resource_exhausted") || msgLower.includes("quota")) {
         quotaBlockedThisCall.add(step.model);
         modelCooldownUntil.set(step.model, Date.now() + 180_000);
@@ -1031,16 +1026,17 @@ async function generateVisionWithResilientRetry(
         status === 503 ||
         msgLower.includes("unavailable") ||
         msgLower.includes("high demand") ||
-        msgLower.includes("overloaded") ||
-        msgLower.includes("timeout")
+        msgLower.includes("overloaded")
       ) {
         transient503Models.push(step);
         modelCooldownUntil.set(step.model, Date.now() + 25_000);
+      } else if (isTimeout) {
+        transient503Models.push(step);
       } else if (status === 404) {
         modelCooldownUntil.set(step.model, Date.now() + 600_000);
       }
 
-      logCoreDiag("warn", requestId, "gemini_attempt_failed", {
+      logCoreDiag("info", requestId, "gemini_attempt_retry", {
         label,
         model: step.model,
         httpStatus: status || null,
@@ -1057,29 +1053,34 @@ async function generateVisionWithResilientRetry(
     const remainingMs = overallDeadline - Date.now();
     if (remainingMs < 4000) break;
     if (i > 0) {
-      const waitMs = Math.min(i === 1 ? 80 : 150, Math.max(0, remainingMs - 5000));
+      const waitMs = Math.min(120, Math.max(0, remainingMs - 5000));
       if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
     }
     const ok = await attemptStep(firstPass[i], `Pass1 ${i + 1}/${firstPass.length}`);
     if (ok) return ok;
   }
 
-  // Fast second pass on the most responsive non-429 pools (prefers Gemini 3.5 flash/lite) to absorb brief 503 blips
+  // Percobaan ulang cepat pada model tercepat non-429 bila sempat terjadi 503/timeout singkat dan sisa waktu cukup
   const secondPassCandidates = [
-    ...transient503Models.filter((s) => s.model.startsWith("gemini-3.5-")),
-    ...transient503Models.filter((s) => !s.model.startsWith("gemini-3.5-"))
+    ...transient503Models.filter((s) => s.model === "gemini-3.1-flash-lite"),
+    ...transient503Models.filter((s) => s.model !== "gemini-3.1-flash-lite")
   ]
     .filter((s, idx, arr) => !quotaBlockedThisCall.has(s.model) && arr.findIndex((x) => x.model === s.model) === idx)
-    .slice(0, 3);
+    .slice(0, 2);
 
   for (let j = 0; j < secondPassCandidates.length; j++) {
     const remainingMs = overallDeadline - Date.now();
-    if (remainingMs < 5500) break;
-    await new Promise((r) => setTimeout(r, j === 0 ? 550 : 900));
+    if (remainingMs < 7000) break;
+    await new Promise((r) => setTimeout(r, j === 0 ? 450 : 750));
     const ok = await attemptStep(secondPassCandidates[j], `Pass2 ${j + 1}/${secondPassCandidates.length}`);
     if (ok) return ok;
   }
 
+  logCoreDiag("error", requestId, "gemini_all_attempts_exhausted", {
+    itemCount,
+    hasEssays,
+    reason: getErrorCodeAndMsg(lastError).safeMsg.slice(0, 180)
+  });
   throw lastError || new Error("Layanan AI sedang sibuk. Silakan coba beberapa saat lagi.");
 }
 

@@ -428,7 +428,7 @@ export default async function handler(
       httpStatus: outcome.httpStatus,
       success: Boolean(outcome.payload?.success),
       photoRejected: Boolean(outcome.payload?.photoRejected),
-      errorCode: outcome.payload?.errorCode || null,
+      ...(outcome.payload?.errorCode ? { errorCode: outcome.payload.errorCode } : {}),
       durationMs: Date.now() - startedAt
     });
 
