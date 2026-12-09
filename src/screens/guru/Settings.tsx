@@ -6,6 +6,7 @@ import { BookOpen, Building, AlertTriangle, Plus, Trash2, Save, Users, CheckCirc
 import DigitalSignatureUpload from '../../components/DigitalSignatureUpload';
 import ClassSelectWithCustom from '../../components/ClassSelectWithCustom';
 import { isMtsClass } from '../../lib/schoolClasses';
+import { syncSubjectAddedToAll, syncSubjectRemovedFromClass } from '../../lib/raporService';
 
 export default function SettingsGuru() {
   const { userData, login } = useAuth();
@@ -80,7 +81,10 @@ export default function SettingsGuru() {
       if (docSnap.exists()) {
         const data = docSnap.data();
         setSubjects(data.subjects || []);
-        setKkmMap(data.kkmMap || {});
+        setKkmMap({
+          ...(data.kkm && typeof data.kkm === 'object' ? data.kkm : {}),
+          ...(data.kkmMap && typeof data.kkmMap === 'object' ? data.kkmMap : {}),
+        });
       } else {
         setSubjects([]);
         setKkmMap({});
@@ -108,10 +112,10 @@ export default function SettingsGuru() {
         name: waliName,
         academicYear: tahunAjaran
       });
-      alert('Identitas kelas berhasil diperbarui!');
+      showToast('Identitas kelas berhasil diperbarui!', 'success');
     } catch (error) {
       console.error(error);
-      alert('Gagal memperbarui identitas kelas.');
+      showToast('Gagal memperbarui identitas kelas.', 'error');
     } finally {
       setSavingKelas(false);
     }
@@ -223,23 +227,26 @@ export default function SettingsGuru() {
 
   const handleAddSubject = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newSubject.trim()) return;
-    if (subjects.includes(newSubject.trim())) {
+    const trimmed = newSubject.trim();
+    if (!trimmed) return;
+    if (subjects.some(s => s.toLowerCase() === trimmed.toLowerCase())) {
       showToast('Mata pelajaran sudah ada.', 'error');
       return;
     }
-    
+
     setSavingSubjects(true);
     try {
-      const updated = [...subjects, newSubject.trim()];
-      const updatedKkm = { ...kkmMap, [newSubject.trim()]: Number(newSubjectKkm) || 75 };
-      await setDoc(doc(db, 'mata_pelajaran', assignedClass), { 
-        subjects: updated,
-        kkmMap: updatedKkm
-      }, { merge: true });
+      const kkmVal = Number(newSubjectKkm) || 75;
+      await syncSubjectAddedToAll({
+        classId: assignedClass,
+        subjectName: trimmed,
+        kkm: kkmVal,
+        actorName: userData?.name || 'Guru',
+        fallbackSubjects: subjects,
+      });
       setNewSubject('');
       setNewSubjectKkm(75);
-      showToast(`Mata pelajaran ${newSubject} dengan KKM ${newSubjectKkm} berhasil ditambahkan!`, 'success');
+      showToast(`Mapel "${trimmed}" (KKM ${kkmVal}) ditambahkan & otomatis terhubung ke Input Nilai dan Rapor!`, 'success');
     } catch (error) {
       console.error(error);
       showToast('Gagal menambah mata pelajaran.', 'error');
@@ -260,9 +267,11 @@ export default function SettingsGuru() {
     try {
       await setDoc(doc(db, 'mata_pelajaran', assignedClass), {
         subjects,
-        kkmMap
+        kkmMap,
+        kkm: kkmMap,
+        updatedAt: new Date().toISOString(),
       }, { merge: true });
-      showToast('Daftar KKM per mata pelajaran berhasil diperbarui!', 'success');
+      showToast('Daftar KKM per mata pelajaran berhasil diperbarui & sinkron ke Rapor!', 'success');
     } catch (err) {
       console.error(err);
       showToast('Gagal menyimpan KKM mata pelajaran.', 'error');
@@ -274,14 +283,13 @@ export default function SettingsGuru() {
   const handleRemoveSubject = async (subj: string) => {
     setSavingSubjects(true);
     try {
-      const updated = subjects.filter(s => s !== subj);
-      const updatedKkm = { ...kkmMap };
-      delete updatedKkm[subj];
-      await setDoc(doc(db, 'mata_pelajaran', assignedClass), { 
-        subjects: updated,
-        kkmMap: updatedKkm
-      }, { merge: true });
-      showToast(`Mata pelajaran ${subj} dihapus.`, 'success');
+      await syncSubjectRemovedFromClass({
+        classId: assignedClass,
+        subjectName: subj,
+        fallbackSubjects: subjects,
+        actorName: userData?.name || 'Guru',
+      });
+      showToast(`Mapel "${subj}" dihapus & otomatis disembunyikan dari Input Nilai dan Rapor kelas ini.`, 'success');
     } catch (error) {
       console.error(error);
       showToast('Gagal menghapus mata pelajaran.', 'error');

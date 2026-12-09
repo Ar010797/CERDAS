@@ -851,19 +851,18 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
             </div>
           </section>
 
-          {/* 5. C. ASPEK KEHADIRAN, AKHLAK & PENGUASAAN HAFALAN */}
+          {/* 5. C. ASPEK KEHADIRAN & AKHLAK */}
           <section className="mb-3 page-break-inside-avoid">
             <div className="flex items-center gap-1.5 mb-1" style={{ fontSize: '10pt', fontWeight: 700, paddingLeft: '2mm' }}>
               <StarIcon />
-              <span>C. Aspek Kehadiran, Akhlak &amp; Penguasaan Hafalan</span>
+              <span>C. Aspek Kehadiran &amp; Akhlak</span>
             </div>
 
             <div style={{ border: '0.85pt solid #000000', borderRadius: '4px', overflow: 'hidden' }}>
               <table className="w-full" style={{ borderCollapse: 'collapse', tableLayout: 'fixed', fontSize: isF4 ? '9pt' : '8.5pt' }}>
                 <colgroup>
-                  <col style={{ width: '34%' }} />
-                  <col style={{ width: '32%' }} />
-                  <col style={{ width: '34%' }} />
+                  <col style={{ width: '50%' }} />
+                  <col style={{ width: '50%' }} />
                 </colgroup>
                 <thead>
                   <tr style={{ backgroundColor: '#f7f7f7' }}>
@@ -872,14 +871,9 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
                         <UsersIcon /> Kehadiran
                       </span>
                     </th>
-                    <th style={{ borderRight: '0.7pt solid #000', borderBottom: '0.7pt solid #000', padding: '1.3mm', fontWeight: 700 }}>
-                      <span className="inline-flex items-center justify-center gap-1.5">
-                        <HeartHandIcon /> Akhlak
-                      </span>
-                    </th>
                     <th style={{ borderBottom: '0.7pt solid #000', padding: '1.3mm', fontWeight: 700 }}>
                       <span className="inline-flex items-center justify-center gap-1.5">
-                        <QuranIcon /> Penguasaan Hafalan
+                        <HeartHandIcon /> Akhlak
                       </span>
                     </th>
                   </tr>
@@ -887,7 +881,7 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
                 <tbody>
                   <tr>
                     {/* Kehadiran */}
-                    <td style={{ borderRight: '0.7pt solid #000', padding: '2mm 6mm', verticalAlign: 'top' }}>
+                    <td style={{ borderRight: '0.7pt solid #000', padding: '2.2mm 10mm', verticalAlign: 'top' }}>
                       <table className="w-full" style={{ borderCollapse: 'collapse' }}>
                         <tbody>
                           {[
@@ -896,10 +890,10 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
                             ['Alpa', record.kehadiran?.alpa],
                           ].map(([label, val]) => (
                             <tr key={String(label)}>
-                              <td style={{ padding: '0.6mm 0', width: '58%' }}>{label}</td>
-                              <td style={{ padding: '0.6mm 0', width: '12%' }}>:</td>
-                              <td style={{ padding: '0.6mm 0', fontVariantNumeric: 'tabular-nums' }}>
-                                {val === '' || val === undefined || val === null ? '-' : `${val}`}
+                              <td style={{ padding: '0.65mm 0', width: '58%' }}>{label}</td>
+                              <td style={{ padding: '0.65mm 0', width: '12%' }}>:</td>
+                              <td style={{ padding: '0.65mm 0', fontVariantNumeric: 'tabular-nums', fontWeight: 600 }}>
+                                {val === '' || val === undefined || val === null ? '-' : `${val} hari`}
                               </td>
                             </tr>
                           ))}
@@ -908,32 +902,15 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
                     </td>
 
                     {/* Akhlak */}
-                    <td style={{ borderRight: '0.7pt solid #000', padding: '2mm 5mm', verticalAlign: 'top' }}>
+                    <td style={{ padding: '2.2mm 10mm', verticalAlign: 'top' }}>
                       <table className="w-full" style={{ borderCollapse: 'collapse' }}>
                         <tbody>
                           {akhlakAspects.map((asp) => (
                             <tr key={asp}>
-                              <td style={{ padding: '0.5mm 0', width: '68%' }}>{asp}</td>
-                              <td style={{ padding: '0.5mm 0', width: '10%' }}>:</td>
-                              <td style={{ padding: '0.5mm 0', fontWeight: 600 }}>
+                              <td style={{ padding: '0.55mm 0', width: '64%' }}>{asp}</td>
+                              <td style={{ padding: '0.55mm 0', width: '10%' }}>:</td>
+                              <td style={{ padding: '0.55mm 0', fontWeight: 600 }}>
                                 {record.akhlak?.[asp] || '-'}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </td>
-
-                    {/* Penguasaan Hafalan */}
-                    <td style={{ padding: '1.8mm 5mm', verticalAlign: 'top' }}>
-                      <table className="w-full" style={{ borderCollapse: 'collapse' }}>
-                        <tbody>
-                          {hafalanAspects.map((asp) => (
-                            <tr key={asp}>
-                              <td style={{ padding: '0.35mm 0', width: '68%' }}>{asp}</td>
-                              <td style={{ padding: '0.35mm 0', width: '10%' }}>:</td>
-                              <td style={{ padding: '0.35mm 0', fontWeight: 600 }}>
-                                {record.hafalan?.[asp] || '-'}
                               </td>
                             </tr>
                           ))}
@@ -1096,12 +1073,16 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
                           alt="Tanda Tangan Wali Kelas"
                           referrerPolicy="no-referrer"
                           style={{
-                            width: `${Math.min(31, (resolvedWaliSig.widthMm || 26) * 0.86)}mm`,
-                            maxHeight: `${isF4 ? 17 : 15}mm`,
+                            width: `${Math.min(54, Math.max(14, (resolvedWaliSig.widthMm || 32) * 0.82))}mm`,
+                            maxHeight: `${Math.min(34, Math.max(10, (resolvedWaliSig.heightMm || 22) * 0.88))}mm`,
+                            maxWidth: 'none',
                             objectFit: 'contain',
                             background: 'transparent',
-                            transform: `translate(${resolvedWaliSig.offsetX || 0}mm, ${resolvedWaliSig.offsetY || 0}mm)`,
-                            position: 'relative',
+                            position: 'absolute',
+                            bottom: 0,
+                            left: '50%',
+                            transform: `translate(calc(-50% + ${(resolvedWaliSig.offsetX || 0) * 0.82}mm), ${(resolvedWaliSig.offsetY || 0) * 0.82}mm)`,
+                            pointerEvents: 'none',
                             zIndex: 2,
                           }}
                         />
@@ -1129,12 +1110,16 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
                           alt={`Tanda Tangan ${principalRoleTitle}`}
                           referrerPolicy="no-referrer"
                           style={{
-                            width: `${Math.min(31, (resolvedPrincipalSig.widthMm || 26) * 0.86)}mm`,
-                            maxHeight: `${isF4 ? 17 : 15}mm`,
+                            width: `${Math.min(54, Math.max(14, (resolvedPrincipalSig.widthMm || 32) * 0.82))}mm`,
+                            maxHeight: `${Math.min(34, Math.max(10, (resolvedPrincipalSig.heightMm || 22) * 0.88))}mm`,
+                            maxWidth: 'none',
                             objectFit: 'contain',
                             background: 'transparent',
-                            transform: `translate(${resolvedPrincipalSig.offsetX || 0}mm, ${resolvedPrincipalSig.offsetY || 0}mm)`,
-                            position: 'relative',
+                            position: 'absolute',
+                            bottom: 0,
+                            left: '50%',
+                            transform: `translate(calc(-50% + ${(resolvedPrincipalSig.offsetX || 0) * 0.82}mm), ${(resolvedPrincipalSig.offsetY || 0) * 0.82}mm)`,
+                            pointerEvents: 'none',
                             zIndex: 2,
                           }}
                         />
@@ -1186,12 +1171,16 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
                         alt={`Tanda Tangan ${principalRoleTitle}`}
                         referrerPolicy="no-referrer"
                         style={{
-                          width: `${Math.min(44, resolvedPrincipalSig.widthMm || 32)}mm`,
-                          maxHeight: `${isF4 ? 20 : 17}mm`,
+                          width: `${Math.min(75, Math.max(16, resolvedPrincipalSig.widthMm || 36))}mm`,
+                          maxHeight: `${Math.min(44, Math.max(10, resolvedPrincipalSig.heightMm || 26))}mm`,
+                          maxWidth: 'none',
                           objectFit: 'contain',
                           background: 'transparent',
-                          transform: `translate(${resolvedPrincipalSig.offsetX || 0}mm, ${resolvedPrincipalSig.offsetY || 0}mm)`,
-                          position: 'relative',
+                          position: 'absolute',
+                          bottom: 0,
+                          left: '50%',
+                          transform: `translate(calc(-50% + ${resolvedPrincipalSig.offsetX || 0}mm), ${resolvedPrincipalSig.offsetY || 0}mm)`,
+                          pointerEvents: 'none',
                           zIndex: 2,
                         }}
                       />
@@ -1222,12 +1211,16 @@ export const RaporDocumentView: React.FC<RaporDocumentViewProps> = ({
                         alt="Tanda Tangan Wali Kelas"
                         referrerPolicy="no-referrer"
                         style={{
-                          width: `${Math.min(44, resolvedWaliSig.widthMm || 32)}mm`,
-                          maxHeight: `${isF4 ? 20 : 17}mm`,
+                          width: `${Math.min(75, Math.max(16, resolvedWaliSig.widthMm || 36))}mm`,
+                          maxHeight: `${Math.min(44, Math.max(10, resolvedWaliSig.heightMm || 26))}mm`,
+                          maxWidth: 'none',
                           objectFit: 'contain',
                           background: 'transparent',
-                          transform: `translate(${resolvedWaliSig.offsetX || 0}mm, ${resolvedWaliSig.offsetY || 0}mm)`,
-                          position: 'relative',
+                          position: 'absolute',
+                          bottom: 0,
+                          left: '50%',
+                          transform: `translate(calc(-50% + ${resolvedWaliSig.offsetX || 0}mm), ${resolvedWaliSig.offsetY || 0}mm)`,
+                          pointerEvents: 'none',
                           zIndex: 2,
                         }}
                       />

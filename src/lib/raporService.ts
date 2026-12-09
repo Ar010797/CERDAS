@@ -29,11 +29,13 @@ import {
   RaporSettingsData,
   RaporSignatureRecord,
   RaporStudentOption,
+  RaporSubjectItem,
   buildRaporDocId,
   buildWaliSignatureDocId,
   flattenSubjectIds,
 } from './raporTypes';
 import { getClassVariants, isMtsClass, normalizeClassName } from './schoolClasses';
+import { extractSemesterGrades } from './gradeSync';
 
 const RAPOR_SETTINGS_DOC = doc(db, 'rapor_settings', 'utama');
 const SCHOOL_SETTINGS_DOC = doc(db, 'pengaturan_sekolah', 'utama');
@@ -81,11 +83,13 @@ export function mergeRaporSettings(raw: any, schoolFallback?: any): RaporSetting
       colorMode: raw?.watermark?.colorMode || base.watermark.colorMode || 'original',
     },
     kompetensiDasar:
-      Array.isArray(raw?.kompetensiDasar) && raw.kompetensiDasar.length > 0
+      Array.isArray(raw?.kompetensiDasar) &&
+      (raw.kompetensiDasar.length > 0 || raw?.subjectsCustomized === true || Boolean(raw?.updatedAt))
         ? raw.kompetensiDasar
         : base.kompetensiDasar,
     ciriKhusus:
-      Array.isArray(raw?.ciriKhusus) && raw.ciriKhusus.length > 0
+      Array.isArray(raw?.ciriKhusus) &&
+      (raw.ciriKhusus.length > 0 || raw?.subjectsCustomized === true || Boolean(raw?.updatedAt))
         ? raw.ciriKhusus
         : base.ciriKhusus,
     akhlakAspects:
@@ -161,8 +165,9 @@ export async function saveRaporSettings(
   settings: RaporSettingsData,
   actorName: string
 ): Promise<void> {
-  const payload: RaporSettingsData = {
+  const payload: RaporSettingsData & { subjectsCustomized: boolean } = {
     ...settings,
+    subjectsCustomized: true,
     updatedAt: new Date().toISOString(),
     updatedBy: actorName,
   };
@@ -732,19 +737,19 @@ export function mergeAutoGradesIntoRaporRecord(
   record: RaporRecord,
   bySubject: Record<string, any> | undefined | null,
   settings: RaporSettingsData,
-  options?: { overwriteManual?: boolean }
+  options?: { overwriteManual?: boolean; clearMissing?: boolean }
 ): { record: RaporRecord; autoFilledCount: number; changed: boolean } {
   if (record.status === 'final') {
     return { record, autoFilledCount: 0, changed: false };
   }
 
   const mapped = mapGradesBySubjectToRaporScores(bySubject, settings);
-  if (mapped.matchedCount === 0) {
-    return { record, autoFilledCount: 0, changed: false };
-  }
+  // Secara default, Input Nilai menjadi sumber kebenaran utama agar perubahan tugas/UH/UTS/UAS otomatis masuk ke rapor
+  const overwriteManual = options?.overwriteManual !== false;
+  const clearMissing = options?.clearMissing === true;
 
   const manualKeys = new Set<string>(
-    options?.overwriteManual ? [] : ((record as any).manualOverrides || [])
+    overwriteManual ? [] : ((record as any).manualOverrides || [])
   );
 
   const flatKD = flattenSubjectIds(settings.kompetensiDasar);
@@ -757,26 +762,40 @@ export function mergeAutoGradesIntoRaporRecord(
   let changed = false;
   let autoFilledCount = 0;
 
-  for (const [id, score] of Object.entries(mapped.scoresKD)) {
+  for (const s of flatKD) {
+    const id = s.id;
     if (manualKeys.has(`kd:${id}`)) continue;
+    const score = mapped.scoresKD[id];
     const prev = nextKD[id];
     const kkmVal = prev?.kkm !== '' && prev?.kkm !== undefined ? prev.kkm : (kkmByKD.get(id) ?? 70);
-    if (prev?.nilai !== score || prev?.kkm !== kkmVal) {
-      nextKD[id] = { kkm: kkmVal, nilai: score };
+    if (score !== undefined) {
+      if (prev?.nilai !== score || prev?.kkm !== kkmVal) {
+        nextKD[id] = { kkm: kkmVal, nilai: score };
+        changed = true;
+      }
+      autoFilledCount++;
+    } else if (clearMissing && prev && prev.nilai !== '') {
+      nextKD[id] = { kkm: kkmVal, nilai: '' };
       changed = true;
     }
-    autoFilledCount++;
   }
 
-  for (const [id, score] of Object.entries(mapped.scoresCK)) {
+  for (const s of flatCK) {
+    const id = s.id;
     if (manualKeys.has(`ck:${id}`)) continue;
+    const score = mapped.scoresCK[id];
     const prev = nextCK[id];
     const kkmVal = prev?.kkm !== '' && prev?.kkm !== undefined ? prev.kkm : (kkmByCK.get(id) ?? 70);
-    if (prev?.nilai !== score || prev?.kkm !== kkmVal) {
-      nextCK[id] = { kkm: kkmVal, nilai: score };
+    if (score !== undefined) {
+      if (prev?.nilai !== score || prev?.kkm !== kkmVal) {
+        nextCK[id] = { kkm: kkmVal, nilai: score };
+        changed = true;
+      }
+      autoFilledCount++;
+    } else if (clearMissing && prev && prev.nilai !== '') {
+      nextCK[id] = { kkm: kkmVal, nilai: '' };
       changed = true;
     }
-    autoFilledCount++;
   }
 
   if (!changed) {
@@ -795,11 +814,11 @@ export function mergeAutoGradesIntoRaporRecord(
 }
 
 /**
- * Listener realtime seluruh dokumen `grades` agar nilai Tugas/UH/PTS/PAS/Koreksi Foto
- * langsung masuk otomatis ke modul rapor tanpa perlu klik tarik manual.
+ * Listener realtime seluruh dokumen `grades` (termasuk `gradesBySemester` Sem 1 & 2)
+ * agar nilai Tugas/UH/UTS/UAS/Tugas Online/Koreksi Foto langsung tampil otomatis di Rapor.
  */
-export function subscribeGradesForRapor(
-  onChange: (gradesByStudentId: Record<string, Record<string, any>>) => void
+export function subscribeGradeDocsForRapor(
+  onChange: (gradeDocsByStudentId: Record<string, Record<string, any>>) => void
 ): () => void {
   return onSnapshot(
     collection(db, 'grades'),
@@ -808,24 +827,44 @@ export function subscribeGradesForRapor(
       snap.forEach((d) => {
         const data = d.data() || {};
         const sid = String(data.studentId || d.id || '').trim();
-        if (sid && data.gradesBySubject && typeof data.gradesBySubject === 'object') {
-          map[sid] = data.gradesBySubject;
+        if (sid) {
+          map[sid] = data;
         }
       });
       onChange(map);
     },
     (err) => {
-      console.warn('subscribeGradesForRapor error:', err);
+      console.warn('subscribeGradeDocsForRapor error:', err);
     }
   );
 }
 
 /**
- * Tarik nilai nyata dari koleksi `grades/{studentId}` yang sudah ada di aplikasi
+ * Listener realtime kompatibel mundur (mengembalikan map Semester 1 atau semester tertentu)
+ */
+export function subscribeGradesForRapor(
+  onChange: (gradesByStudentId: Record<string, Record<string, any>>) => void,
+  semester: RaporSemester = '1'
+): () => void {
+  return subscribeGradeDocsForRapor((docsMap) => {
+    const out: Record<string, Record<string, any>> = {};
+    for (const [sid, data] of Object.entries(docsMap)) {
+      const extracted = extractSemesterGrades(data, semester);
+      if (Object.keys(extracted).length > 0) {
+        out[sid] = extracted;
+      }
+    }
+    onChange(out);
+  });
+}
+
+/**
+ * Tarik nilai nyata dari koleksi `grades/{studentId}` sesuai semester
  */
 export async function pullGradesFromExistingDb(
   studentId: string,
-  settings: RaporSettingsData
+  settings: RaporSettingsData,
+  semester: RaporSemester = '1'
 ): Promise<{
   scoresKD: Record<string, number>;
   scoresCK: Record<string, number>;
@@ -835,8 +874,410 @@ export async function pullGradesFromExistingDb(
   if (!snap.exists()) {
     return { scoresKD: {}, scoresCK: {}, matchedCount: 0 };
   }
-  const bySubject: Record<string, any> = snap.data()?.gradesBySubject || {};
+  const bySubject = extractSemesterGrades(snap.data(), semester);
   return mapGradesBySubjectToRaporScores(bySubject, settings);
+}
+
+// =============================================================================
+// SINKRONISASI 2-ARAH MATA PELAJARAN (Rapor Master Mapel <-> mata_pelajaran/{kelas})
+// =============================================================================
+
+const isCiriKhususKeyword = (name: string): boolean => {
+  const n = normalizeSubjectKey(name);
+  return (
+    n.includes('alislam') ||
+    n.includes('aqidah') ||
+    n.includes('akidah') ||
+    n.includes('akhlak') ||
+    n.includes('fiqih') ||
+    n.includes('fikih') ||
+    n.includes('fiqh') ||
+    n.includes('tarikh') ||
+    n.includes('ski') ||
+    n.includes('sejarahkebudayaanislam') ||
+    n.includes('sejarahislam') ||
+    n.includes('bahasaarab') ||
+    n.includes('barab') ||
+    n.includes('quran') ||
+    n.includes('hadits') ||
+    n.includes('hadis') ||
+    n.includes('tahfidz') ||
+    n.includes('tahfiz') ||
+    n.includes('tajwid') ||
+    n.includes('nahwu') ||
+    n.includes('shorof') ||
+    n.includes('sirah') ||
+    n.includes('ibadah')
+  );
+};
+
+export function areSubjectNamesEquivalent(a: string, b: string): boolean {
+  const na = normalizeSubjectKey(a);
+  const nb = normalizeSubjectKey(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const aliasA = SUBJECT_ALIASES[na] || [];
+  const aliasB = SUBJECT_ALIASES[nb] || [];
+  if (aliasA.includes(nb) || aliasB.includes(na)) return true;
+  for (const [canon, aliases] of Object.entries(SUBJECT_ALIASES)) {
+    const group = [canon, ...aliases];
+    if (group.includes(na) && group.includes(nb)) return true;
+  }
+  return false;
+}
+
+function buildDynamicSubjectId(group: 'kd' | 'ck', name: string): string {
+  const slug = String(name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40);
+  return `dyn_${group}_${slug || 'mapel'}`;
+}
+
+/**
+ * Dapatkan daftar nama flat seluruh mapel di dalam `RaporSettingsData`
+ */
+export function getAllMasterSubjectNames(settings: RaporSettingsData): string[] {
+  const names: string[] = [];
+  for (const s of flattenSubjectIds(settings.kompetensiDasar)) {
+    if (s.name.trim()) names.push(s.name.trim());
+  }
+  for (const s of flattenSubjectIds(settings.ciriKhusus)) {
+    if (s.name.trim()) names.push(s.name.trim());
+  }
+  return names;
+}
+
+/**
+ * Listener realtime daftar mata pelajaran kelas dari `mata_pelajaran/{classId}`
+ */
+export function subscribeClassSubjects(
+  classId: string,
+  onChange: (data: { subjects: string[] | null; kkmMap: Record<string, number> }) => void
+): () => void {
+  const trimmed = String(classId || '').trim();
+  if (!trimmed) {
+    onChange({ subjects: null, kkmMap: {} });
+    return () => {};
+  }
+
+  return onSnapshot(
+    doc(db, 'mata_pelajaran', trimmed),
+    (snap) => {
+      if (!snap.exists()) {
+        onChange({ subjects: null, kkmMap: {} });
+        return;
+      }
+      const d = snap.data() || {};
+      const subjects = Array.isArray(d.subjects)
+        ? d.subjects.map((s: any) => String(s || '').trim()).filter(Boolean)
+        : null;
+      const kkmMap: Record<string, number> = {
+        ...(d.kkm && typeof d.kkm === 'object' ? d.kkm : {}),
+        ...(d.kkmMap && typeof d.kkmMap === 'object' ? d.kkmMap : {}),
+      };
+      onChange({ subjects, kkmMap });
+    },
+    (err) => {
+      console.warn('subscribeClassSubjects error:', err);
+      onChange({ subjects: null, kkmMap: {} });
+    }
+  );
+}
+
+/**
+ * Resolusi daftar mapel efektif pada Rapor untuk kelas tertentu berdasarkan `mata_pelajaran/{classId}`.
+ * - Jika `classSubjects === null` (kelas belum punya daftar khusus), tampilkan master `settings`.
+ * - Jika `classSubjects` tersedia:
+ *   1. Mapel yang DIHAPUS dari kelas otomatis HILANG dari Rapor (termasuk grup Mulok jika semua anaknya dihapus).
+ *   2. Mapel baru yang DITAMBAHKAN di kelas otomatis MUNCUL di Rapor (CK untuk PAI/Islami, KD untuk umum).
+ */
+export function resolveEffectiveRaporSettingsForClass(
+  settings: RaporSettingsData,
+  classSubjects: string[] | null,
+  classKkmMap?: Record<string, number>
+): RaporSettingsData {
+  if (classSubjects === null) return settings;
+
+  const cleanClassSubjects = classSubjects.map((s) => String(s || '').trim()).filter(Boolean);
+  const matchedClassIdx = new Set<number>();
+
+  const findMatchingClassIdx = (targetName: string): number => {
+    const exact = cleanClassSubjects.findIndex(
+      (cs, idx) => !matchedClassIdx.has(idx) && normalizeSubjectKey(cs) === normalizeSubjectKey(targetName)
+    );
+    if (exact >= 0) return exact;
+    return cleanClassSubjects.findIndex(
+      (cs, idx) => !matchedClassIdx.has(idx) && areSubjectNamesEquivalent(cs, targetName)
+    );
+  };
+
+  const resolveKkm = (classSubjectName: string, fallback: number): number => {
+    if (!classKkmMap) return fallback;
+    const direct = classKkmMap[classSubjectName];
+    if (direct !== undefined && !Number.isNaN(Number(direct))) return Number(direct);
+    return fallback;
+  };
+
+  const filterList = (items: RaporSubjectItem[]): RaporSubjectItem[] => {
+    const out: RaporSubjectItem[] = [];
+    for (const item of items) {
+      if (item.children && item.children.length > 0) {
+        const keptChildren: NonNullable<RaporSubjectItem['children']> = [];
+        for (const ch of item.children) {
+          const idx = findMatchingClassIdx(ch.name);
+          if (idx >= 0) {
+            matchedClassIdx.add(idx);
+            keptChildren.push({
+              ...ch,
+              defaultKkm: resolveKkm(cleanClassSubjects[idx], ch.defaultKkm),
+            });
+          }
+        }
+        if (keptChildren.length > 0) {
+          out.push({ ...item, children: keptChildren });
+        }
+      } else {
+        const idx = findMatchingClassIdx(item.name);
+        if (idx >= 0) {
+          matchedClassIdx.add(idx);
+          out.push({
+            ...item,
+            defaultKkm: resolveKkm(cleanClassSubjects[idx], item.defaultKkm),
+          });
+        }
+      }
+    }
+    return out;
+  };
+
+  const nextKD = filterList(settings.kompetensiDasar);
+  const nextCK = filterList(settings.ciriKhusus);
+
+  // Tambahkan mapel baru di kelas yang belum tercantum di master rapor
+  cleanClassSubjects.forEach((subjName, idx) => {
+    if (matchedClassIdx.has(idx)) return;
+    const group: 'kd' | 'ck' = isCiriKhususKeyword(subjName) ? 'ck' : 'kd';
+    const kkm = resolveKkm(subjName, 70);
+    const dynItem: RaporSubjectItem = {
+      id: buildDynamicSubjectId(group, subjName),
+      name: subjName,
+      defaultKkm: kkm,
+    };
+    if (group === 'ck') {
+      nextCK.push(dynItem);
+    } else {
+      nextKD.push(dynItem);
+    }
+  });
+
+  return {
+    ...settings,
+    kompetensiDasar: nextKD,
+    ciriKhusus: nextCK,
+  };
+}
+
+/**
+ * Tambah satu mata pelajaran ke kelas (`mata_pelajaran/{classId}`)
+ * sekaligus memastikan mapel tsb tersedia di Master Mapel Rapor (`rapor_settings/utama`).
+ */
+export async function syncSubjectAddedToAll(params: {
+  classId: string;
+  subjectName: string;
+  kkm?: number;
+  group?: 'kd' | 'ck';
+  actorName?: string;
+  fallbackSubjects?: string[];
+}): Promise<{ subjects: string[]; kkmMap: Record<string, number> }> {
+  const classId = String(params.classId || '').trim();
+  const name = String(params.subjectName || '').trim();
+  const kkm = Number.isFinite(Number(params.kkm)) ? Math.min(100, Math.max(0, Number(params.kkm))) : 70;
+  if (!classId || !name) return { subjects: params.fallbackSubjects || [], kkmMap: {} };
+
+  const mpRef = doc(db, 'mata_pelajaran', classId);
+  const mpSnap = await getDoc(mpRef);
+  const existingData = mpSnap.exists() ? mpSnap.data() || {} : {};
+  const currentList: string[] = Array.isArray(existingData.subjects)
+    ? existingData.subjects.map((s: any) => String(s || '').trim()).filter(Boolean)
+    : [...(params.fallbackSubjects || [])];
+  const currentKkm: Record<string, number> = {
+    ...(existingData.kkm && typeof existingData.kkm === 'object' ? existingData.kkm : {}),
+    ...(existingData.kkmMap && typeof existingData.kkmMap === 'object' ? existingData.kkmMap : {}),
+  };
+
+  const already = currentList.some((s) => normalizeSubjectKey(s) === normalizeSubjectKey(name));
+  const nextList = already ? currentList : [...currentList, name];
+  currentKkm[name] = kkm;
+
+  await setDoc(
+    mpRef,
+    {
+      classId,
+      subjects: nextList,
+      kkm: currentKkm,
+      kkmMap: currentKkm,
+      updatedAt: new Date().toISOString(),
+    },
+    { merge: true }
+  );
+
+  // Pastikan juga tercantum di rapor_settings/utama (non-destruktif)
+  try {
+    const rSnap = await getDoc(RAPOR_SETTINGS_DOC);
+    const merged = mergeRaporSettings(rSnap.exists() ? rSnap.data() : null);
+    const allMaster = getAllMasterSubjectNames(merged);
+    const existsInMaster = allMaster.some((m) => areSubjectNamesEquivalent(m, name));
+    if (!existsInMaster) {
+      const targetGroup: 'kd' | 'ck' = params.group || (isCiriKhususKeyword(name) ? 'ck' : 'kd');
+      const newItem: RaporSubjectItem = {
+        id: buildDynamicSubjectId(targetGroup, name),
+        name,
+        defaultKkm: kkm,
+      };
+      const updatedSettings: RaporSettingsData = {
+        ...merged,
+        kompetensiDasar: targetGroup === 'kd' ? [...merged.kompetensiDasar, newItem] : merged.kompetensiDasar,
+        ciriKhusus: targetGroup === 'ck' ? [...merged.ciriKhusus, newItem] : merged.ciriKhusus,
+      };
+      await saveRaporSettings(updatedSettings, params.actorName || 'Guru');
+    }
+  } catch (err) {
+    console.warn('[syncSubjectAddedToAll -> rapor_settings warning]:', err);
+  }
+
+  return { subjects: nextList, kkmMap: currentKkm };
+}
+
+/**
+ * Hapus satu mata pelajaran dari kelas (`mata_pelajaran/{classId}`).
+ * Karena Rapor membaca `resolveEffectiveRaporSettingsForClass`, mapel otomatis hilang dari
+ * Input Nilai, Koreksi Foto, Tugas Online, Pratinjau Rapor, dan PDF Rapor kelas tersebut!
+ */
+export async function syncSubjectRemovedFromClass(params: {
+  classId: string;
+  subjectName: string;
+  fallbackSubjects?: string[];
+  alsoRemoveFromMasterIfUnused?: boolean;
+  actorName?: string;
+}): Promise<{ subjects: string[]; kkmMap: Record<string, number> }> {
+  const classId = String(params.classId || '').trim();
+  const name = String(params.subjectName || '').trim();
+  if (!classId || !name) return { subjects: params.fallbackSubjects || [], kkmMap: {} };
+
+  const mpRef = doc(db, 'mata_pelajaran', classId);
+  const mpSnap = await getDoc(mpRef);
+  const existingData = mpSnap.exists() ? mpSnap.data() || {} : {};
+  const currentList: string[] = Array.isArray(existingData.subjects)
+    ? existingData.subjects.map((s: any) => String(s || '').trim()).filter(Boolean)
+    : [...(params.fallbackSubjects || [])];
+  const currentKkm: Record<string, number> = {
+    ...(existingData.kkm && typeof existingData.kkm === 'object' ? existingData.kkm : {}),
+    ...(existingData.kkmMap && typeof existingData.kkmMap === 'object' ? existingData.kkmMap : {}),
+  };
+
+  const nextList = currentList.filter((s) => normalizeSubjectKey(s) !== normalizeSubjectKey(name));
+  delete currentKkm[name];
+
+  await setDoc(
+    mpRef,
+    {
+      classId,
+      subjects: nextList,
+      kkm: currentKkm,
+      kkmMap: currentKkm,
+      updatedAt: new Date().toISOString(),
+    },
+    { merge: true }
+  );
+
+  return { subjects: nextList, kkmMap: currentKkm };
+}
+
+/**
+ * Propagasikan penambahan / penghapusan mapel di Master Mapel Rapor (`rapor_settings/utama`)
+ * ke SELURUH dokumen `mata_pelajaran/*` agar penghapusan & penambahan mapel di Rapor
+ * langsung tersambung ke Input Nilai, Pengaturan Kelas, Tugas Online, Koreksi Foto, dan Rapor tiap kelas.
+ */
+export async function syncMasterRaporSubjectsToAllClasses(
+  prevSettings: RaporSettingsData,
+  nextSettings: RaporSettingsData
+): Promise<{ updatedClasses: number; added: string[]; removed: string[] }> {
+  const prevItems = [
+    ...flattenSubjectIds(prevSettings.kompetensiDasar),
+    ...flattenSubjectIds(prevSettings.ciriKhusus),
+  ];
+  const nextItems = [
+    ...flattenSubjectIds(nextSettings.kompetensiDasar),
+    ...flattenSubjectIds(nextSettings.ciriKhusus),
+  ];
+
+  const addedItems = nextItems.filter(
+    (ni) => !prevItems.some((pi) => normalizeSubjectKey(pi.name) === normalizeSubjectKey(ni.name))
+  );
+  const removedItems = prevItems.filter(
+    (pi) => !nextItems.some((ni) => normalizeSubjectKey(ni.name) === normalizeSubjectKey(pi.name))
+  );
+
+  if (addedItems.length === 0 && removedItems.length === 0) {
+    return { updatedClasses: 0, added: [], removed: [] };
+  }
+
+  const snap = await getDocs(collection(db, 'mata_pelajaran'));
+  let updatedClasses = 0;
+
+  for (const d of snap.docs) {
+    const data = d.data() || {};
+    if (!Array.isArray(data.subjects)) continue;
+
+    let list: string[] = data.subjects.map((s: any) => String(s || '').trim()).filter(Boolean);
+    const kkmMap: Record<string, number> = {
+      ...(data.kkm && typeof data.kkm === 'object' ? data.kkm : {}),
+      ...(data.kkmMap && typeof data.kkmMap === 'object' ? data.kkmMap : {}),
+    };
+    let changed = false;
+
+    // Hapus mapel yang dihapus di Master Mapel Rapor
+    for (const rem of removedItems) {
+      const before = list.length;
+      list = list.filter((s) => !areSubjectNamesEquivalent(s, rem.name));
+      if (list.length !== before) {
+        changed = true;
+        delete kkmMap[rem.name];
+      }
+    }
+
+    // Tambahkan mapel baru dari Master Mapel Rapor
+    for (const add of addedItems) {
+      const exists = list.some((s) => areSubjectNamesEquivalent(s, add.name));
+      if (!exists) {
+        list.push(add.name);
+        kkmMap[add.name] = add.defaultKkm ?? 70;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      await setDoc(
+        d.ref,
+        {
+          subjects: list,
+          kkm: kkmMap,
+          kkmMap,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+      updatedClasses++;
+    }
+  }
+
+  return {
+    updatedClasses,
+    added: addedItems.map((i) => i.name),
+    removed: removedItems.map((i) => i.name),
+  };
 }
 
 /**

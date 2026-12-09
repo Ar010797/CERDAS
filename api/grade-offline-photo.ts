@@ -71,16 +71,28 @@ function parseMultipart(req: any, res: any): Promise<void> {
   });
 }
 
-export default async function handler(req: IncomingMessage & { body?: any; file?: any }, res: ServerResponse) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+function applyCorsHeaders(req: IncomingMessage, res: ServerResponse) {
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  if (origin && origin !== "null") {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Access-Control-Allow-Credentials", "true");
+    res.setHeader("Vary", "Origin");
+  } else {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+  }
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
   res.setHeader(
     "Access-Control-Allow-Headers",
-    "Origin, X-Requested-With, Content-Type, Accept, Authorization"
+    "Origin, X-Requested-With, Content-Type, Accept, Authorization, Cache-Control"
   );
+  res.setHeader("Access-Control-Max-Age", "86400");
+}
+
+export default async function handler(req: IncomingMessage & { body?: any; file?: any }, res: ServerResponse) {
+  applyCorsHeaders(req, res);
 
   if (req.method === "OPTIONS") {
-    res.statusCode = 200;
+    res.statusCode = 204;
     res.end();
     return;
   }
@@ -104,8 +116,10 @@ export default async function handler(req: IncomingMessage & { body?: any; file?
         await parseMultipart(req, res);
       } catch (err: any) {
         const isSizeErr = err?.code === "LIMIT_FILE_SIZE";
-        sendJson(res, isSizeErr ? 413 : 400, {
+        sendJson(res, 200, {
           success: false,
+          errorCode: isSizeErr ? "PAYLOAD_TOO_LARGE" : "BAD_UPLOAD",
+          retryable: !isSizeErr,
           error: isSizeErr
             ? "Ukuran foto terlalu besar (maksimal 20 MB). Kompres atau ambil ulang foto dengan resolusi standar."
             : "Gagal membaca unggahan foto. Silakan coba ulang."
@@ -125,12 +139,14 @@ export default async function handler(req: IncomingMessage & { body?: any; file?
           body = await readRawJsonBody(req, 25 * 1024 * 1024);
         } catch (err: any) {
           const code = Number(err?.statusCode) || 400;
-          sendJson(res, code, {
+          sendJson(res, 200, {
             success: false,
+            errorCode: code === 413 ? "PAYLOAD_TOO_LARGE" : "BAD_JSON",
+            retryable: code !== 413,
             error:
               code === 413
                 ? "Ukuran foto terlalu besar. Silakan gunakan foto dengan resolusi lebih kecil."
-                : "Format data koreksi tidak valid."
+                : "Format data koreksi tidak valid. Silakan coba kirim ulang."
           });
           return;
         }
@@ -158,8 +174,10 @@ export default async function handler(req: IncomingMessage & { body?: any; file?
     sendJson(res, outcome.httpStatus, outcome.payload);
   } catch (err: any) {
     console.error("[Serverless Grade Offline Photo Error]:", err?.message || err);
-    sendJson(res, 500, {
+    sendJson(res, 200, {
       success: false,
+      errorCode: "SERVER_ERROR",
+      retryable: true,
       error: "Terjadi kesalahan server saat memproses koreksi foto. Silakan coba lagi."
     });
   }

@@ -210,17 +210,19 @@ export default function OnlineQuizTakerModal({
       // 2. Save submission to Firestore
       await setDoc(doc(db, 'pengumpulan_tugas', subId), payload, { merge: true });
 
-      // 2b. Sinkronisasi otomatis nilai TERTINGGI kuis tugas ke buku rapot bagian tugas (grades/{studentId}.gradesBySubject)
+      // 2b. Sinkronisasi otomatis nilai TERTINGGI kuis online ke Input Nilai & Rapor (anti-duplikat per semester & tugas)
       try {
         await syncAssignmentGradeToRapot({
           studentId: student.id,
           studentName: student.name,
           classId: assignment.classId,
           subject: assignment.subject || 'Umum',
-          score: bestScore, // NILAI TERTINGGI YANG DISIMPAN KE RAPOT
+          score: bestScore, // NILAI TERTINGGI YANG DISIMPAN KE INPUT NILAI & RAPOR
           maxScore: assignment.maxScore || 100,
           assignmentId: assignment.id,
-          assignmentTitle: assignment.title
+          assignmentTitle: assignment.title,
+          semester: (assignment as any)?.semester || undefined,
+          category: (assignment as any)?.assessmentCategory || 'tugas',
         });
       } catch (syncErr) {
         console.warn('Sync quiz grade to rapot error:', syncErr);

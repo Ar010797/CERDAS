@@ -57,11 +57,12 @@ export const SignatureBgRemoverUploader: React.FC<SignatureBgRemoverUploaderProp
   const [ownerName, setOwnerName] = useState(initialRecord?.ownerName || fallbackName);
   const [ownerNip, setOwnerNip] = useState(initialRecord?.ownerNip || fallbackNip);
   const [roleLabel, setRoleLabel] = useState(initialRecord?.roleLabel || roleDefaultLabel);
-  const [widthMm, setWidthMm] = useState(initialRecord?.widthMm || 30);
-  const [heightMm, setHeightMm] = useState(initialRecord?.heightMm || 16);
+  const [widthMm, setWidthMm] = useState(initialRecord?.widthMm || 36);
+  const [heightMm, setHeightMm] = useState(initialRecord?.heightMm || 24);
+  const [lockAspect, setLockAspect] = useState(true);
   const [offsetX, setOffsetX] = useState(initialRecord?.offsetX || 0);
   const [offsetY, setOffsetY] = useState(initialRecord?.offsetY || 0);
-  const [aspectRatio, setAspectRatio] = useState(initialRecord?.aspectRatio || 1.9);
+  const [aspectRatio, setAspectRatio] = useState(initialRecord?.aspectRatio || 1.8);
   const [consentConfirmed, setConsentConfirmed] = useState<boolean>(
     initialRecord?.consentConfirmed ?? true
   );
@@ -87,11 +88,11 @@ export const SignatureBgRemoverUploader: React.FC<SignatureBgRemoverUploaderProp
     setOwnerName(initialRecord?.ownerName || fallbackName);
     setOwnerNip(initialRecord?.ownerNip || fallbackNip);
     setRoleLabel(initialRecord?.roleLabel || roleDefaultLabel);
-    setWidthMm(initialRecord?.widthMm || 30);
-    setHeightMm(initialRecord?.heightMm || 16);
+    setWidthMm(initialRecord?.widthMm || 36);
+    setHeightMm(initialRecord?.heightMm || 24);
     setOffsetX(initialRecord?.offsetX || 0);
     setOffsetY(initialRecord?.offsetY || 0);
-    setAspectRatio(initialRecord?.aspectRatio || 1.9);
+    setAspectRatio(initialRecord?.aspectRatio || 1.8);
     setConsentConfirmed(initialRecord?.consentConfirmed ?? true);
     setSavedImageUrl(initialRecord?.imageUrl || '');
     setBgRemovedFlag(initialRecord?.bgRemoved ?? false);
@@ -575,34 +576,129 @@ export const SignatureBgRemoverUploader: React.FC<SignatureBgRemoverUploaderProp
       {/* Pengaturan Ukuran & Posisi + Simulasi Nyata di Rapor */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 pt-2 border-t border-slate-100 dark:border-slate-800">
         <div className="space-y-4">
-          <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-            Pengaturan Ukuran &amp; Posisi pada Dokumen Rapor
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+              Pengaturan Ukuran &amp; Posisi pada Dokumen Rapor
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setWidthMm(36);
+                setHeightMm(24);
+                setOffsetX(0);
+                setOffsetY(0);
+              }}
+              className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+            >
+              Reset Posisi
+            </button>
+          </div>
+
+          {/* Preset Ukuran Nyata */}
+          <div className="grid grid-cols-4 gap-1.5">
+            {[
+              { label: 'Kecil', w: 24, h: 16 },
+              { label: 'Normal', w: 34, h: 22 },
+              { label: 'Besar', w: 46, h: 30 },
+              { label: 'Nyata', w: 58, h: 36 },
+            ].map((p) => {
+              const isSelected = Math.abs(widthMm - p.w) <= 2;
+              return (
+                <button
+                  key={p.label}
+                  type="button"
+                  onClick={() => {
+                    setWidthMm(p.w);
+                    setHeightMm(
+                      lockAspect
+                        ? Math.min(44, Math.max(10, Math.round(p.w / Math.max(0.5, aspectRatio))))
+                        : p.h
+                    );
+                  }}
+                  className={`px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                    isSelected
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+                  }`}
+                >
+                  <div>{p.label}</div>
+                  <div className={`text-[9px] font-normal ${isSelected ? 'text-indigo-100' : 'text-slate-400'}`}>
+                    {p.w} mm
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
           <div>
             <div className="flex justify-between text-xs text-slate-600 dark:text-slate-400 mb-1">
               <span>Lebar Tanda Tangan</span>
-              <span className="tabular-nums font-medium">{widthMm} mm</span>
+              <span className="tabular-nums font-semibold text-slate-800 dark:text-slate-200">{widthMm} mm</span>
             </div>
             <input
               type="range"
               min={16}
-              max={48}
+              max={75}
               step={1}
               value={widthMm}
-              onChange={(e) => setWidthMm(Number(e.target.value))}
+              onChange={(e) => {
+                const nextW = Number(e.target.value);
+                setWidthMm(nextW);
+                if (lockAspect) {
+                  setHeightMm(
+                    Math.min(44, Math.max(10, Math.round(nextW / Math.max(0.5, aspectRatio))))
+                  );
+                }
+              }}
               className="w-full accent-indigo-600"
             />
           </div>
+
+          <div>
+            <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400 mb-1">
+              <span>Tinggi Maksimal</span>
+              <div className="flex items-center gap-2">
+                <label className="inline-flex items-center gap-1 text-[10px] text-slate-500 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={lockAspect}
+                    onChange={(e) => setLockAspect(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600"
+                  />
+                  Proporsional
+                </label>
+                <span className="tabular-nums font-semibold text-slate-800 dark:text-slate-200">{heightMm} mm</span>
+              </div>
+            </div>
+            <input
+              type="range"
+              min={10}
+              max={44}
+              step={1}
+              value={heightMm}
+              onChange={(e) => {
+                const nextH = Number(e.target.value);
+                setHeightMm(nextH);
+                if (lockAspect) {
+                  setWidthMm(
+                    Math.min(75, Math.max(16, Math.round(nextH * Math.max(0.5, aspectRatio))))
+                  );
+                }
+              }}
+              className="w-full accent-indigo-600"
+            />
+          </div>
+
           <div className="grid grid-cols-2 gap-4">
             <div>
               <div className="flex justify-between text-xs text-slate-600 dark:text-slate-400 mb-1">
-                <span>Geser Horizontal</span>
+                <span>Geser Kiri / Kanan</span>
                 <span className="tabular-nums font-medium">{offsetX > 0 ? `+${offsetX}` : offsetX} mm</span>
               </div>
               <input
                 type="range"
-                min={-12}
-                max={12}
+                min={-20}
+                max={20}
                 step={0.5}
                 value={offsetX}
                 onChange={(e) => setOffsetX(Number(e.target.value))}
@@ -611,13 +707,13 @@ export const SignatureBgRemoverUploader: React.FC<SignatureBgRemoverUploaderProp
             </div>
             <div>
               <div className="flex justify-between text-xs text-slate-600 dark:text-slate-400 mb-1">
-                <span>Geser Vertikal</span>
+                <span>Geser Atas / Bawah</span>
                 <span className="tabular-nums font-medium">{offsetY > 0 ? `+${offsetY}` : offsetY} mm</span>
               </div>
               <input
                 type="range"
-                min={-8}
-                max={8}
+                min={-18}
+                max={18}
                 step={0.5}
                 value={offsetY}
                 onChange={(e) => setOffsetY(Number(e.target.value))}
@@ -626,7 +722,11 @@ export const SignatureBgRemoverUploader: React.FC<SignatureBgRemoverUploaderProp
             </div>
           </div>
 
-          <label className="flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-400 pt-2 cursor-pointer">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Tips: Geser vertikal ke nilai positif (+2 s.d. +6 mm) agar goresan tanda tangan sedikit menyentuh garis/nama seperti tanda tangan asli.
+          </p>
+
+          <label className="flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-400 pt-1 cursor-pointer">
             <input
               type="checkbox"
               checked={consentConfirmed}
@@ -639,13 +739,13 @@ export const SignatureBgRemoverUploader: React.FC<SignatureBgRemoverUploaderProp
           </label>
         </div>
 
-        {/* Simulasi Kolom Pengesahan Rapor (Kertas Putih Hitam-Putih) */}
+        {/* Simulasi Kolom Pengesahan Rapor (Kertas Putih Hitam-Putih — Tanpa Terpotong) */}
         <div>
           <p className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-2">
-            Pratinjau pada Kolom Tanda Tangan Rapor (Hitam Putih)
+            Pratinjau Nyata pada Kolom Tanda Tangan Rapor
           </p>
           <div
-            className="bg-white text-black border border-slate-300 rounded-lg p-5 flex flex-col items-center justify-center text-center"
+            className="bg-white text-black border border-slate-300 rounded-lg px-5 py-7 flex flex-col items-center justify-center text-center overflow-hidden"
             style={{ fontFamily: 'Georgia, "Times New Roman", serif' }}
           >
             <div className="text-xs font-semibold">{roleLabel || roleDefaultLabel}</div>
@@ -656,10 +756,16 @@ export const SignatureBgRemoverUploader: React.FC<SignatureBgRemoverUploaderProp
                   alt="Simulasi tanda tangan"
                   style={{
                     width: `${widthMm}mm`,
-                    maxHeight: '20mm',
+                    maxHeight: `${heightMm}mm`,
+                    maxWidth: 'none',
                     objectFit: 'contain',
                     background: 'transparent',
-                    transform: `translate(${offsetX}mm, ${offsetY}mm)`,
+                    position: 'absolute',
+                    bottom: 0,
+                    left: '50%',
+                    transform: `translate(calc(-50% + ${offsetX}mm), ${offsetY}mm)`,
+                    pointerEvents: 'none',
+                    zIndex: 2,
                   }}
                 />
               ) : (
@@ -668,7 +774,7 @@ export const SignatureBgRemoverUploader: React.FC<SignatureBgRemoverUploaderProp
                 </span>
               )}
             </div>
-            <div className="w-40 border-b border-dotted border-black" />
+            <div className="w-44 border-b border-dotted border-black relative z-[1]" />
             <div className="text-xs font-bold mt-1">{ownerName || 'Nama Pemilik TTD'}</div>
             {ownerNip.trim() && (
               <div className="text-[10px] text-neutral-800">NIP. {ownerNip.trim()}</div>

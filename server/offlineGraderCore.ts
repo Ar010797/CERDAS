@@ -420,6 +420,175 @@ export function validateRowAlignmentAndShift<
   });
 }
 
+function medianOf(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+}
+
+/**
+ * Column-wise robust bounding-box regularizer (Theil-Sen median slope regression).
+ * Fixes subtle downward/upward drift in Gemini vision row coordinates on tabular MCQ grids
+ * (e.g. No. 29 cropping No. 30's physical row) WITHOUT ever mutating detected answers.
+ */
+export function regularizeColumnRowBboxes<
+  T extends {
+    number: number;
+    type?: "multiple_choice" | "essay" | string;
+    bbox: { ymin: number; xmin: number; ymax: number; xmax: number };
+    rawBbox?: { ymin: number; xmin: number; ymax: number; xmax: number };
+  }
+>(items: T[]): T[] {
+  if (items.length < 4) return items;
+
+  const isFallbackFullBox = (b?: { ymin: number; xmin: number; ymax: number; xmax: number }) =>
+    !b ||
+    b.xmax <= b.xmin ||
+    b.ymax <= b.ymin ||
+    (b.xmax - b.xmin > 850 && b.ymax - b.ymin > 850);
+
+  // Only regularize multiple-choice (tabular) rows; essays have variable multi-line heights.
+  const mcqValid = items
+    .filter((it) => (it.type ?? "multiple_choice") === "multiple_choice" && !isFallbackFullBox(it.bbox))
+    .sort((a, b) => a.number - b.number);
+
+  if (mcqValid.length < 4) return items;
+
+  const globalMedW = Math.max(30, medianOf(mcqValid.map((it) => it.bbox.xmax - it.bbox.xmin)));
+  const globalMedH = Math.max(6, medianOf(mcqValid.map((it) => it.bbox.ymax - it.bbox.ymin)));
+
+  // Split sequential MCQ numbers into vertical columns.
+  // A new column starts when: gap in question numbers > 3, big horizontal jump, or strong upward wrap.
+  const columns: T[][] = [];
+  let currentCol: T[] = [];
+
+  for (const it of mcqValid) {
+    if (currentCol.length === 0) {
+      currentCol.push(it);
+      continue;
+    }
+    const prev = currentCol[currentCol.length - 1];
+    const prevCy = (prev.bbox.ymin + prev.bbox.ymax) / 2;
+    const currCy = (it.bbox.ymin + it.bbox.ymax) / 2;
+    const prevCx = (prev.bbox.xmin + prev.bbox.xmax) / 2;
+    const currCx = (it.bbox.xmin + it.bbox.xmax) / 2;
+
+    const numGap = it.number - prev.number;
+    const horizJump = Math.abs(currCx - prevCx) > globalMedW * 0.48 || Math.abs(it.bbox.xmin - prev.bbox.xmin) > globalMedW * 0.45;
+    const wrappedUp = currCy < prevCy - globalMedH * 2.2;
+
+    if (numGap <= 0 || numGap > 3 || horizJump || wrappedUp) {
+      columns.push(currentCol);
+      currentCol = [it];
+    } else {
+      currentCol.push(it);
+    }
+  }
+  if (currentCol.length > 0) columns.push(currentCol);
+
+  const correctedBoxes = new Map<
+    number,
+    { bbox: { ymin: number; xmin: number; ymax: number; xmax: number }; rawBbox: { ymin: number; xmin: number; ymax: number; xmax: number } }
+  >();
+
+  const clamp1000 = (n: number) => Math.max(0, Math.min(1000, Math.round(n)));
+
+  for (const col of columns) {
+    if (col.length < 4) continue;
+
+    // Pairwise Theil-Sen slopes: dy / dNumber for distinct row numbers
+    const slopes: number[] = [];
+    for (let i = 0; i < col.length; i++) {
+      const ci = (col[i].bbox.ymin + col[i].bbox.ymax) / 2;
+      for (let j = i + 1; j < col.length; j++) {
+        const dn = col[j].number - col[i].number;
+        if (dn <= 0) continue;
+        const cj = (col[j].bbox.ymin + col[j].bbox.ymax) / 2;
+        const s = (cj - ci) / dn;
+        if (s > 2 && s < 250) slopes.push(s);
+      }
+    }
+    if (slopes.length < 3) continue;
+
+    const slope = medianOf(slopes);
+    if (!Number.isFinite(slope) || slope < 4) continue;
+
+    // Verify column is genuinely regular-grid (majority of items fit near the line)
+    const baseNum = col[0].number;
+    const intercepts = col.map((it) => (it.bbox.ymin + it.bbox.ymax) / 2 - slope * (it.number - baseNum));
+    const intercept = medianOf(intercepts);
+
+    const residuals = col.map((it) => {
+      const cy = (it.bbox.ymin + it.bbox.ymax) / 2;
+      const predCy = intercept + slope * (it.number - baseNum);
+      return Math.abs(cy - predCy);
+    });
+    const mad = medianOf(residuals);
+    // If median deviation exceeds 0.45 row pitch, layout is irregular (e.g. non-tabular questions with stems) -> skip
+    if (mad > slope * 0.45) continue;
+
+    const colMedXmin = medianOf(col.map((it) => it.bbox.xmin));
+    const colMedXmax = medianOf(col.map((it) => it.bbox.xmax));
+    const colMedH = medianOf(col.map((it) => it.bbox.ymax - it.bbox.ymin));
+    // Clamp row box height tightly around the vertical pitch so adjacent rows never bleed into the crop
+    const targetH = Math.max(6, Math.min(colMedH, slope * 1.06));
+    const halfH = targetH / 2;
+
+    // Also compute slight column slant (dx / dNumber) for mildly tilted camera photos
+    const xSlopes: number[] = [];
+    for (let i = 0; i < col.length; i++) {
+      for (let j = i + 1; j < col.length; j++) {
+        const dn = col[j].number - col[i].number;
+        if (dn <= 0) continue;
+        const xs = (col[j].bbox.xmin - col[i].bbox.xmin) / dn;
+        if (Math.abs(xs) < 25) xSlopes.push(xs);
+      }
+    }
+    const xSlope = xSlopes.length >= 3 ? medianOf(xSlopes) : 0;
+    const xMinIntercept = medianOf(col.map((it) => it.bbox.xmin - xSlope * (it.number - baseNum)));
+    const colWidth = Math.max(24, colMedXmax - colMedXmin);
+
+    for (const it of col) {
+      const idx = it.number - baseNum;
+      const predCy = intercept + slope * idx;
+      const rawCy = (it.bbox.ymin + it.bbox.ymax) / 2;
+      const rawH = it.bbox.ymax - it.bbox.ymin;
+      const driftedY = Math.abs(rawCy - predCy) > slope * 0.24;
+      const bloatedH = rawH > slope * 1.35 || rawH < slope * 0.42;
+
+      const predXmin = xMinIntercept + xSlope * idx;
+      const predXmax = predXmin + colWidth;
+      const driftedX =
+        Math.abs(it.bbox.xmin - predXmin) > colWidth * 0.14 ||
+        Math.abs(it.bbox.xmax - predXmax) > colWidth * 0.14;
+
+      if (driftedY || bloatedH || driftedX) {
+        const nextYmin = clamp1000(predCy - halfH);
+        const nextYmax = clamp1000(Math.max(nextYmin + 4, predCy + halfH));
+        const nextXmin = clamp1000(driftedX ? predXmin : Math.min(it.bbox.xmin, predXmin));
+        const nextXmax = clamp1000(Math.max(nextXmin + 12, driftedX ? predXmax : Math.max(it.bbox.xmax, predXmax)));
+        correctedBoxes.set(it.number, {
+          bbox: { ymin: nextYmin, xmin: nextXmin, ymax: nextYmax, xmax: nextXmax },
+          rawBbox: { ...it.bbox }
+        });
+      }
+    }
+  }
+
+  if (correctedBoxes.size === 0) return items;
+
+  return items.map((it) => {
+    const fix = correctedBoxes.get(it.number);
+    if (!fix) return it;
+    return {
+      ...it,
+      rawBbox: it.rawBbox ?? fix.rawBbox,
+      bbox: fix.bbox
+    };
+  });
+}
+
 export function normalizeUploadedMimeType(rawMime: string, fileName?: string): string {
   let mime = String(rawMime || "image/jpeg").toLowerCase().trim();
   if (mime === "image/jpg") mime = "image/jpeg";
@@ -958,7 +1127,7 @@ Sistem WAJIB mengenali tanda silang (X) sebagai penanda utama (bukan mengandalka
    - 'empty': Tidak ada tanda jawaban pada semua opsi A–E ('activeMarks': [], 'cancelledMarks': []) -> 'detectedAnswer': "KOSONG", 'needsVerification': false.
 3. Isi 'markType': "X" (silang), "O" (lingkaran), "mixed", "none" (kosong), atau "unclear".
 4. Isi 'confidence': "high" / "medium" / "low" dan 'confidencePercent': integer 0–99 (jujur sesuai kejelasan bukti; jangan mengklaim 100%).
-5. Isi 'bbox': { ymin, xmin, ymax, xmax } (integer 0–1000) melingkupi angka nomor soal tercetak beserta seluruh opsi A–E pada baris itu.
+5. Isi 'bbox': { ymin, xmin, ymax, xmax } (integer 0–1000) secara KETAT & PRESISI melingkupi HANYA SATU baris soal tersebut (dari garis batas atas baris hingga garis batas bawah baris itu saja, mencakup angka nomor tercetak di kiri sampai opsi terakhir di kanan — JANGAN menggeser ke baris sebelum/sesudahnya).
 6. Jaga 'rawMarksObserved' SANGAT SINGKAT (maks 6 kata, mis. "X tipis di B", "X di A dicoret =, X di B", "2 X aktif A&C", "kosong", "noda di A, X di D").
 7. Untuk soal Uraian/Isian: transkripsikan jawaban tulisan tangan siswa apa adanya (atau 'KOSONG'/'TIDAK_JELAS'), isi 'earnedPoints' & 'isCorrect'.
 8. Wajib kembalikan TEPAT ${normalizedKey.length} item (tidak boleh terlewat atau ganda) untuk nomor: ${normalizedKey.map((k) => k.number).join(", ")}.`;
@@ -1342,6 +1511,7 @@ Sistem WAJIB mengenali tanda silang (X) sebagai penanda utama (bukan mengandalka
     // Skip cross-row spatial check in targeted sparse recheckMode (only a few non-consecutive rows)
     if (!recheckMode) {
       gradedItems = validateRowAlignmentAndShift(gradedItems);
+      gradedItems = regularizeColumnRowBboxes(gradedItems);
     }
 
     // Authoritative totals calculation

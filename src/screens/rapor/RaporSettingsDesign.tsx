@@ -33,6 +33,7 @@ import {
   saveRaporSettings,
   subscribeRaporSettings,
   subscribeRaporSignatures,
+  syncMasterRaporSubjectsToAllClasses,
 } from '../../lib/raporService';
 import { optimizeSchoolImage } from '../../lib/signatureProcessor';
 import RaporDocumentView from '../../components/rapor/RaporDocumentView';
@@ -79,10 +80,10 @@ export default function RaporSettingsDesign() {
   const [newCkName, setNewCkName] = useState('');
   const [newCkKkm, setNewCkKkm] = useState(70);
   const [newAkhlak, setNewAkhlak] = useState('');
-  const [newHafalan, setNewHafalan] = useState('');
 
   const logoInputRef = useRef<HTMLInputElement>(null);
   const wmInputRef = useRef<HTMLInputElement>(null);
+  const lastSavedSettingsRef = useRef<RaporSettingsData>(DEFAULT_RAPOR_SETTINGS);
 
   const notify = (text: string, type: 'success' | 'error' = 'success') => {
     setToast({ text, type });
@@ -92,6 +93,7 @@ export default function RaporSettingsDesign() {
   useEffect(() => {
     const unsubSettings = subscribeRaporSettings((data, raw) => {
       setSettings(data);
+      lastSavedSettingsRef.current = data;
       setSchoolRaw(raw);
       setLoaded(true);
     });
@@ -109,8 +111,21 @@ export default function RaporSettingsDesign() {
     }
     setSaving(true);
     try {
+      const prevSnapshot = lastSavedSettingsRef.current;
       await saveRaporSettings(settings, actorName);
-      notify('Pengaturan desain rapor tersimpan permanen dan tersinkronisasi ke seluruh perangkat.');
+      const syncInfo = await syncMasterRaporSubjectsToAllClasses(prevSnapshot, settings);
+      lastSavedSettingsRef.current = settings;
+
+      if (syncInfo.added.length > 0 || syncInfo.removed.length > 0) {
+        const parts: string[] = [];
+        if (syncInfo.added.length > 0) parts.push(`+${syncInfo.added.length} mapel`);
+        if (syncInfo.removed.length > 0) parts.push(`-${syncInfo.removed.length} mapel`);
+        notify(
+          `Pengaturan tersimpan & daftar mapel (${parts.join(', ')}) otomatis disinkronkan ke ${syncInfo.updatedClasses} kelas (Input Nilai, Tugas Online, Koreksi Foto & Rapor).`
+        );
+      } else {
+        notify('Pengaturan desain rapor tersimpan permanen dan tersinkronisasi ke seluruh perangkat.');
+      }
     } catch (err: any) {
       notify(err?.message || 'Gagal menyimpan pengaturan desain rapor.', 'error');
     } finally {
@@ -1399,68 +1414,6 @@ export default function RaporSettingsDesign() {
                           akhlakAspects: Array.from(new Set([...p.akhlakAspects, newAkhlak.trim()])),
                         }));
                         setNewAkhlak('');
-                      }}
-                      className="px-2.5 py-1.5 text-xs font-medium bg-slate-800 text-white rounded-md cursor-pointer"
-                    >
-                      +
-                    </button>
-                  </div>
-                </div>
-
-                <div className="space-y-2">
-                  <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                    Aspek Penguasaan Hafalan Al-Qur&apos;an
-                  </h4>
-                  <div className="space-y-1">
-                    {settings.hafalanAspects.map((asp) => (
-                      <div
-                        key={asp}
-                        className="flex items-center justify-between px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
-                      >
-                        <span>{asp}</span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setSettings((p) => ({
-                              ...p,
-                              hafalanAspects: p.hafalanAspects.filter((x) => x !== asp),
-                            }))
-                          }
-                          className="text-slate-400 hover:text-rose-600 cursor-pointer"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 pt-1 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={settings.includeKebersihan}
-                      onChange={(e) =>
-                        setSettings((p) => ({ ...p, includeKebersihan: e.target.checked }))
-                      }
-                      className="rounded text-indigo-600"
-                    />
-                    <span>Tampilkan baris Kebersihan &amp; Kerapian</span>
-                  </label>
-                  <div className="flex gap-1.5">
-                    <input
-                      type="text"
-                      value={newHafalan}
-                      onChange={(e) => setNewHafalan(e.target.value)}
-                      placeholder="Tambah aspek hafalan..."
-                      className="flex-1 px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!newHafalan.trim()) return;
-                        setSettings((p) => ({
-                          ...p,
-                          hafalanAspects: Array.from(new Set([...p.hafalanAspects, newHafalan.trim()])),
-                        }));
-                        setNewHafalan('');
                       }}
                       className="px-2.5 py-1.5 text-xs font-medium bg-slate-800 text-white rounded-md cursor-pointer"
                     >

@@ -61,6 +61,7 @@ import {
   suggestNextClass,
 } from '../../lib/raporTypes';
 import {
+  areSubjectNamesEquivalent,
   createEmptyRaporRecord,
   deleteRaporRecord,
   finalizeRaporRecord,
@@ -70,12 +71,16 @@ import {
   refreshFinalizedSnapshot,
   reopenRaporRecord,
   resolveActiveSignaturesForClass,
+  resolveEffectiveRaporSettingsForClass,
   saveRaporRecord,
-  subscribeGradesForRapor,
+  saveRaporSignature,
+  subscribeClassSubjects,
+  subscribeGradeDocsForRapor,
   subscribeRaporSettings,
   subscribeRaporSignatures,
   subscribeStudentsForRapor,
 } from '../../lib/raporService';
+import { extractSemesterGrades } from '../../lib/gradeSync';
 import RaporDocumentView from '../../components/rapor/RaporDocumentView';
 import { downloadRaporPdf } from '../../lib/raporPdfGenerator';
 
@@ -85,7 +90,6 @@ export type RaporSection =
   | 'nilai'
   | 'kehadiran'
   | 'akhlak'
-  | 'hafalan'
   | 'catatan'
   | 'kenaikan'
   | 'cetak'
@@ -112,9 +116,9 @@ const SECTION_META: Record<
     icon: FileText,
   },
   nilai: {
-    title: 'Input Nilai Mata Pelajaran',
-    subtitle: 'Pengembangan Kompetensi Dasar dan Mata Pelajaran Ciri Khusus dengan predikat & rata-rata kelas otomatis.',
-    shortLabel: 'Input Nilai',
+    title: 'Nilai Mata Pelajaran (Otomatis)',
+    subtitle: 'Terisi otomatis dari rata-rata Input Nilai (Tugas, UH, UTS, UAS, Tugas Online & Koreksi Foto) sesuai semester aktif.',
+    shortLabel: 'Nilai Otomatis',
     icon: BookOpen,
   },
   kehadiran: {
@@ -128,12 +132,6 @@ const SECTION_META: Record<
     subtitle: 'Berikan predikat sikap, kedisiplinan, tanggung jawab, dan kesopanan siswa.',
     shortLabel: 'Akhlak',
     icon: HeartHandshake,
-  },
-  hafalan: {
-    title: "Penilaian Hafalan Al-Qur'an",
-    subtitle: 'Evaluasi kelancaran, tajwid, makhraj, adab membaca, dan kebersihan siswa.',
-    shortLabel: 'Hafalan',
-    icon: BookOpen,
   },
   catatan: {
     title: 'Catatan Wali Kelas & Pengesahan',
@@ -213,12 +211,31 @@ export default function RaporModule({ section }: RaporModuleProps) {
   const [saving, setSaving] = useState(false);
   const [pulling, setPulling] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
-  // Nilai realtime dari koleksi `grades/{studentId}` untuk sinkronisasi otomatis ke rapor
-  const [gradesByStudentMap, setGradesByStudentMap] = useState<Record<string, Record<string, any>>>({});
+  // Dokumen nilai realtime dari koleksi `grades/{studentId}` (terpisah Semester 1 & 2)
+  const [gradeDocsByStudentMap, setGradeDocsByStudentMap] = useState<Record<string, Record<string, any>>>({});
+  // Daftar mata pelajaran kelas aktif dari `mata_pelajaran/{selectedClass}` (sinkron 2-arah!)
+  const [classSubjectsInfo, setClassSubjectsInfo] = useState<{
+    subjects: string[] | null;
+    kkmMap: Record<string, number>;
+  }>({ subjects: null, kkmMap: {} });
 
-  // Pratinjau & Cetak options
+  // Pratinjau & Cetak options + pengaturan cepat ukuran TTD langsung di halaman cetak
   const [paperSize, setPaperSize] = useState<RaporPaperSize>('A4');
   const [previewScale, setPreviewScale] = useState<number>(0.78);
+  const [showQuickSigPanel, setShowQuickSigPanel] = useState<boolean>(false);
+  const [quickWaliOverride, setQuickWaliOverride] = useState<{
+    widthMm: number;
+    heightMm: number;
+    offsetX: number;
+    offsetY: number;
+  } | null>(null);
+  const [quickPrincipalOverride, setQuickPrincipalOverride] = useState<{
+    widthMm: number;
+    heightMm: number;
+    offsetX: number;
+    offsetY: number;
+  } | null>(null);
+  const [savingQuickSig, setSavingQuickSig] = useState<boolean>(false);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [archivePreviewRecord, setArchivePreviewRecord] = useState<RaporRecord | null>(null);
 
@@ -296,7 +313,7 @@ export default function RaporModule({ section }: RaporModuleProps) {
       }
     });
 
-    const unsubGrades = subscribeGradesForRapor(setGradesByStudentMap);
+    const unsubGrades = subscribeGradeDocsForRapor(setGradeDocsByStudentMap);
 
     return () => {
       unsubSet();
@@ -307,7 +324,7 @@ export default function RaporModule({ section }: RaporModuleProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 2. Subscribe siswa di kelas aktif (terurut abjad A–Z!)
+  // 2. Subscribe siswa & daftar mata pelajaran kelas aktif (terurut abjad A–Z & sinkron 2-arah!)
   useEffect(() => {
     if (!selectedClass) return;
     setLoadingStudents(true);
@@ -316,8 +333,35 @@ export default function RaporModule({ section }: RaporModuleProps) {
       setStudents(sorted);
       setLoadingStudents(false);
     });
-    return () => unsub();
+    const unsubSubj = subscribeClassSubjects(selectedClass, setClassSubjectsInfo);
+    return () => {
+      unsub();
+      unsubSubj();
+    };
   }, [selectedClass]);
+
+  // Ekstrak nilai siswa sesuai semester aktif (Semester 1 / Semester 2)
+  const gradesByStudentMap = useMemo(() => {
+    const out: Record<string, Record<string, any>> = {};
+    for (const [sid, docData] of Object.entries(gradeDocsByStudentMap)) {
+      const semMap = extractSemesterGrades(docData, semester);
+      if (Object.keys(semMap).length > 0) {
+        out[sid] = semMap;
+      }
+    }
+    return out;
+  }, [gradeDocsByStudentMap, semester]);
+
+  // Pengaturan Rapor efektif untuk kelas aktif (mapel yang dihapus hilang, mapel baru muncul!)
+  const effectiveSettings = useMemo(
+    () =>
+      resolveEffectiveRaporSettingsForClass(
+        settings,
+        classSubjectsInfo.subjects,
+        classSubjectsInfo.kkmMap
+      ),
+    [settings, classSubjectsInfo]
+  );
 
   // Pilih siswa pertama secara otomatis bila belum ada yang terpilih atau pindah kelas
   useEffect(() => {
@@ -370,12 +414,17 @@ export default function RaporModule({ section }: RaporModuleProps) {
     return () => unsub();
   }, [section]);
 
-  // Filter rapor khusus kelas yang sedang dibuka + gabungkan otomatis nilai Tugas/UH/PTS/PAS dari `grades`
+  // Filter rapor khusus kelas yang sedang dibuka + gabungkan otomatis nilai Tugas/UH/UTS/UAS dari `grades` (semester aktif)
   const classRapors = useMemo(() => {
     const rawClassRapors = periodRapors.filter((r) => isClassMatch(r.classId, selectedClass));
     const byId = new Map<string, RaporRecord>();
     for (const r of rawClassRapors) {
-      const mergedRes = mergeAutoGradesIntoRaporRecord(r, gradesByStudentMap[r.studentId], settings);
+      const mergedRes = mergeAutoGradesIntoRaporRecord(
+        r,
+        gradesByStudentMap[r.studentId],
+        effectiveSettings,
+        { overwriteManual: true, clearMissing: true }
+      );
       byId.set(r.studentId, mergedRes.record);
     }
     // Sertakan siswa yang belum punya dokumen `rapor_siswa` tetapi sudah punya nilai di `grades`
@@ -389,20 +438,28 @@ export default function RaporModule({ section }: RaporModuleProps) {
         student: { ...stu, absen_number: String(idx + 1) },
         academicYear,
         semester,
-        settings,
+        settings: effectiveSettings,
       });
-      const mergedRes = mergeAutoGradesIntoRaporRecord(virtual, stuGrades, settings);
+      const mergedRes = mergeAutoGradesIntoRaporRecord(virtual, stuGrades, effectiveSettings, {
+        overwriteManual: true,
+        clearMissing: true,
+      });
       if (mergedRes.autoFilledCount > 0) {
         byId.set(stu.id, mergedRes.record);
       }
     }
     return Array.from(byId.values());
-  }, [periodRapors, selectedClass, gradesByStudentMap, settings, students, academicYear, semester]);
+  }, [periodRapors, selectedClass, gradesByStudentMap, effectiveSettings, students, academicYear, semester]);
 
   const raporByStudentId = useMemo(() => {
     const m: Record<string, RaporRecord> = {};
     for (const r of periodRapors) {
-      m[r.studentId] = mergeAutoGradesIntoRaporRecord(r, gradesByStudentMap[r.studentId], settings).record;
+      m[r.studentId] = mergeAutoGradesIntoRaporRecord(
+        r,
+        gradesByStudentMap[r.studentId],
+        effectiveSettings,
+        { overwriteManual: true, clearMissing: true }
+      ).record;
     }
     for (const r of classRapors) {
       if (!m[r.studentId]) {
@@ -410,7 +467,7 @@ export default function RaporModule({ section }: RaporModuleProps) {
       }
     }
     return m;
-  }, [periodRapors, classRapors, gradesByStudentMap, settings]);
+  }, [periodRapors, classRapors, gradesByStudentMap, effectiveSettings]);
 
   // Rata-rata kelas LIVE (hitung dari dokumen rapor + nilai otomatis `grades` + draft aktif siswa yang sedang diedit!)
   const classAverages = useMemo(() => {
@@ -420,13 +477,66 @@ export default function RaporModule({ section }: RaporModuleProps) {
     if (draft && !merged.some((r) => r.studentId === draft.studentId) && isClassMatch(draft.classId, selectedClass)) {
       merged.push(draft);
     }
-    return computeClassAverages(merged, settings.kompetensiDasar, settings.ciriKhusus);
-  }, [classRapors, draft, selectedClass, settings.kompetensiDasar, settings.ciriKhusus]);
+    return computeClassAverages(merged, effectiveSettings.kompetensiDasar, effectiveSettings.ciriKhusus);
+  }, [classRapors, draft, selectedClass, effectiveSettings.kompetensiDasar, effectiveSettings.ciriKhusus]);
 
   const activeSignatures = useMemo(
     () => resolveActiveSignaturesForClass(selectedClass, sigMap, schoolRaw),
     [selectedClass, sigMap, schoolRaw]
   );
+
+  // Sinkronkan slider cepat TTD ketika pindah kelas / data TTD tersimpan berubah
+  useEffect(() => {
+    setQuickWaliOverride(null);
+    setQuickPrincipalOverride(null);
+  }, [selectedClass, activeSignatures.wali?.updatedAt, activeSignatures.principal?.updatedAt]);
+
+  const previewWaliSignature = useMemo(() => {
+    if (!activeSignatures.wali) return null;
+    if (!quickWaliOverride) return activeSignatures.wali;
+    return { ...activeSignatures.wali, ...quickWaliOverride };
+  }, [activeSignatures.wali, quickWaliOverride]);
+
+  const previewPrincipalSignature = useMemo(() => {
+    if (!activeSignatures.principal) return null;
+    if (!quickPrincipalOverride) return activeSignatures.principal;
+    return { ...activeSignatures.principal, ...quickPrincipalOverride };
+  }, [activeSignatures.principal, quickPrincipalOverride]);
+
+  const handleSaveQuickSignatureSizes = async () => {
+    setSavingQuickSig(true);
+    try {
+      const promises: Promise<void>[] = [];
+      if (activeSignatures.wali && quickWaliOverride) {
+        promises.push(
+          saveRaporSignature(
+            { ...activeSignatures.wali, ...quickWaliOverride },
+            actorName
+          )
+        );
+      }
+      if (activeSignatures.principal && quickPrincipalOverride) {
+        promises.push(
+          saveRaporSignature(
+            { ...activeSignatures.principal, ...quickPrincipalOverride },
+            actorName
+          )
+        );
+      }
+      if (promises.length === 0) {
+        notify('Belum ada perubahan ukuran tanda tangan untuk disimpan.', 'info');
+        return;
+      }
+      await Promise.all(promises);
+      setQuickWaliOverride(null);
+      setQuickPrincipalOverride(null);
+      notify('Ukuran & posisi tanda tangan berhasil disimpan dan otomatis berlaku pada cetak & PDF!');
+    } catch (err: any) {
+      notify(err?.message || 'Gagal menyimpan ukuran tanda tangan.', 'error');
+    } finally {
+      setSavingQuickSig(false);
+    }
+  };
 
   const selectedStudent = useMemo(
     () => students.find((s) => s.id === selectedStudentId) || null,
@@ -499,7 +609,10 @@ export default function RaporModule({ section }: RaporModuleProps) {
       };
       const synced = isFinal
         ? hydrated
-        : mergeAutoGradesIntoRaporRecord(hydrated, stuGrades, settings).record;
+        : mergeAutoGradesIntoRaporRecord(hydrated, stuGrades, effectiveSettings, {
+            overwriteManual: true,
+            clearMissing: true,
+          }).record;
       setDraft(synced);
       setIsDirty(false);
     } else {
@@ -510,12 +623,15 @@ export default function RaporModule({ section }: RaporModuleProps) {
         },
         academicYear,
         semester,
-        settings,
+        settings: effectiveSettings,
         waliSig: activeSignatures.wali,
         principalSig: activeSignatures.principal,
         fallbackTeacherName: !isAdmin ? userData?.name || '' : '',
       });
-      const synced = mergeAutoGradesIntoRaporRecord(emptyRec, stuGrades, settings).record;
+      const synced = mergeAutoGradesIntoRaporRecord(emptyRec, stuGrades, effectiveSettings, {
+        overwriteManual: true,
+        clearMissing: true,
+      }).record;
       setDraft(synced);
       setIsDirty(false);
     }
@@ -527,8 +643,8 @@ export default function RaporModule({ section }: RaporModuleProps) {
     storedRaporForSelected?.updatedAt,
     storedRaporForSelected?.status,
     gradesByStudentMap,
-    settings.kompetensiDasar,
-    settings.ciriKhusus,
+    effectiveSettings.kompetensiDasar,
+    effectiveSettings.ciriKhusus,
   ]);
 
   const classOptions = useMemo(() => {
@@ -584,14 +700,14 @@ export default function RaporModule({ section }: RaporModuleProps) {
     }
   };
 
-  // Tarik nilai dari koleksi `grades/{studentId}`
+  // Tarik nilai dari koleksi `grades/{studentId}` sesuai semester aktif
   const handlePullGrades = async () => {
     if (!draft || isLocked) return;
     setPulling(true);
     try {
-      const pulled = await pullGradesFromExistingDb(draft.studentId, settings);
+      const pulled = await pullGradesFromExistingDb(draft.studentId, effectiveSettings, semester);
       if (pulled.matchedCount === 0) {
-        notify('Belum ada nilai mata pelajaran yang cocok di menu Penilaian untuk siswa ini.', 'info');
+        notify(`Belum ada nilai Semester ${semester} yang masuk di menu Input Nilai untuk siswa ini.`, 'info');
         return;
       }
       setDraft((prev) => {
@@ -607,7 +723,7 @@ export default function RaporModule({ section }: RaporModuleProps) {
         return { ...prev, scoresKD: nextKD, scoresCK: nextCK, manualOverrides: [] };
       });
       setIsDirty(true);
-      notify(`Sinkronisasi ulang berhasil: ${pulled.matchedCount} nilai rata-rata (Tugas, UH, PTS, PAS) diperbarui. Klik Simpan untuk mengunci ke draft.`);
+      notify(`Sinkronisasi Semester ${semester} berhasil: ${pulled.matchedCount} nilai rata-rata (Tugas, UH, UTS, UAS) diperbarui.`);
     } catch (err: any) {
       notify(err?.message || 'Gagal menarik nilai dari database.', 'error');
     } finally {
@@ -641,7 +757,7 @@ export default function RaporModule({ section }: RaporModuleProps) {
 
   // Trigger modal finalisasi dengan validasi
   const openFinalizeConfirm = (rec: RaporRecord) => {
-    const check = evaluateRaporCompleteness(rec, settings);
+    const check = evaluateRaporCompleteness(rec, effectiveSettings);
     setConfirmModal({
       type: 'finalize',
       record: rec,
@@ -658,7 +774,7 @@ export default function RaporModule({ section }: RaporModuleProps) {
 
       if (type === 'finalize') {
         const res = await finalizeRaporRecord(record, {
-          settings,
+          settings: effectiveSettings,
           waliSig: sigs.wali,
           principalSig: sigs.principal,
           actorName,
@@ -678,7 +794,7 @@ export default function RaporModule({ section }: RaporModuleProps) {
         notify(`Rapor ${record.studentName} dibuka kembali ke status Draft.`);
       } else if (type === 'refresh_snapshot') {
         const res = await refreshFinalizedSnapshot(record, {
-          settings,
+          settings: effectiveSettings,
           waliSig: sigs.wali,
           principalSig: sigs.principal,
           actorName,
@@ -707,7 +823,17 @@ export default function RaporModule({ section }: RaporModuleProps) {
     setDownloadingPdf(true);
     try {
       const sigs = resolveActiveSignaturesForClass(rec.classId, sigMap, schoolRaw);
-      // Pastikan nilai rata-rata kelas ikut menyertakan seluruh nilai otomatis dari `grades`
+      const useWaliSig =
+        isClassMatch(rec.classId, selectedClass) && previewWaliSignature
+          ? previewWaliSignature
+          : sigs.wali;
+      const usePrincipalSig =
+        isClassMatch(rec.classId, selectedClass) && previewPrincipalSignature
+          ? previewPrincipalSignature
+          : sigs.principal;
+      const targetSettings = isClassMatch(rec.classId, selectedClass) ? effectiveSettings : settings;
+      const recSem: RaporSemester = rec.semester === '2' ? '2' : '1';
+      // Pastikan nilai rata-rata kelas ikut menyertakan seluruh nilai otomatis dari `grades` sesuai semester
       const sameClassPeriod =
         rec.academicYear === academicYear &&
         rec.semester === semester &&
@@ -720,25 +846,38 @@ export default function RaporModule({ section }: RaporModuleProps) {
                   r.semester === rec.semester &&
                   isClassMatch(r.classId, rec.classId)
               )
-              .map((r) => mergeAutoGradesIntoRaporRecord(r, gradesByStudentMap[r.studentId], settings).record);
+              .map(
+                (r) =>
+                  mergeAutoGradesIntoRaporRecord(
+                    r,
+                    extractSemesterGrades(gradeDocsByStudentMap[r.studentId], recSem),
+                    targetSettings,
+                    { overwriteManual: true, clearMissing: true }
+                  ).record
+              );
       const effectiveRec =
         rec.status === 'final'
           ? rec
-          : mergeAutoGradesIntoRaporRecord(rec, gradesByStudentMap[rec.studentId], settings).record;
+          : mergeAutoGradesIntoRaporRecord(
+              rec,
+              extractSemesterGrades(gradeDocsByStudentMap[rec.studentId], recSem),
+              targetSettings,
+              { overwriteManual: true, clearMissing: true }
+            ).record;
       const avgSrc = sameClassPeriod.length > 0 ? sameClassPeriod : [effectiveRec];
       const avgs = computeClassAverages(
         avgSrc.map((x) => (x.id === effectiveRec.id ? effectiveRec : x)),
-        effectiveRec.finalSnapshot?.kompetensiDasar || settings.kompetensiDasar,
-        effectiveRec.finalSnapshot?.ciriKhusus || settings.ciriKhusus
+        effectiveRec.finalSnapshot?.kompetensiDasar || targetSettings.kompetensiDasar,
+        effectiveRec.finalSnapshot?.ciriKhusus || targetSettings.ciriKhusus
       );
 
       await downloadRaporPdf({
         record: effectiveRec,
-        settings,
+        settings: targetSettings,
         classAvgKD: avgs.kd,
         classAvgCK: avgs.ck,
-        waliSignature: sigs.wali,
-        principalSignature: sigs.principal,
+        waliSignature: useWaliSig,
+        principalSignature: usePrincipalSig,
         paperSize: size,
         respectFinalSnapshot: true,
       });
@@ -793,7 +932,7 @@ export default function RaporModule({ section }: RaporModuleProps) {
       } else {
         if (rec.status === 'final') finalCount++;
         else draftCount++;
-        totalPercent += evaluateRaporCompleteness(rec, settings).percent;
+        totalPercent += evaluateRaporCompleteness(rec, effectiveSettings).percent;
       }
     }
     const avgProgress = students.length > 0 ? Math.round(totalPercent / students.length) : 0;
@@ -804,7 +943,7 @@ export default function RaporModule({ section }: RaporModuleProps) {
       emptyCount,
       avgProgress,
     };
-  }, [students, raporByStudentId, settings]);
+  }, [students, raporByStudentId, effectiveSettings]);
 
   // Daftar siswa terfilter untuk tabel Data Rapor
   const filteredStudentRows = useMemo(() => {
@@ -812,12 +951,12 @@ export default function RaporModule({ section }: RaporModuleProps) {
     return students
       .map((st, idx) => {
         const rec = raporByStudentId[st.id] || null;
-        const evalInfo = evaluateRaporCompleteness(rec, settings);
+        const evalInfo = evaluateRaporCompleteness(rec, effectiveSettings);
         const totKD = rec
-          ? computeTableTotals(settings.kompetensiDasar, rec.scoresKD || {}, classAverages.kd, settings.predicateRules)
+          ? computeTableTotals(effectiveSettings.kompetensiDasar, rec.scoresKD || {}, classAverages.kd, effectiveSettings.predicateRules)
           : null;
         const totCK = rec
-          ? computeTableTotals(settings.ciriKhusus, rec.scoresCK || {}, classAverages.ck, settings.predicateRules)
+          ? computeTableTotals(effectiveSettings.ciriKhusus, rec.scoresCK || {}, classAverages.ck, effectiveSettings.predicateRules)
           : null;
         const status: 'empty' | 'draft' | 'final' = !rec ? 'empty' : rec.status;
         return { st, absenUrut: idx + 1, rec, evalInfo, totKD, totCK, status };
@@ -831,7 +970,7 @@ export default function RaporModule({ section }: RaporModuleProps) {
           String(row.rec?.nomorInduk || row.st.nomorInduk || '').toLowerCase().includes(q)
         );
       });
-  }, [students, raporByStudentId, settings, classAverages, searchQuery, statusFilter]);
+  }, [students, raporByStudentId, effectiveSettings, classAverages, searchQuery, statusFilter]);
 
   const filteredArchives = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -848,39 +987,58 @@ export default function RaporModule({ section }: RaporModuleProps) {
     });
   }, [allFinalRapors, isAdmin, selectedClass, searchQuery]);
 
-  const activeHafalanAspects = useMemo(
-    () =>
-      settings.includeKebersihan
-        ? Array.from(new Set([...settings.hafalanAspects, 'Kebersihan']))
-        : settings.hafalanAspects,
-    [settings.hafalanAspects, settings.includeKebersihan]
-  );
-
-  const meta = SECTION_META[section];
-  const isEditorSection = ['nilai', 'kehadiran', 'akhlak', 'hafalan', 'catatan', 'kenaikan', 'cetak'].includes(
+  const meta = SECTION_META[section] || SECTION_META.dashboard;
+  const isEditorSection = ['nilai', 'kehadiran', 'akhlak', 'catatan', 'kenaikan', 'cetak'].includes(
     section
   );
 
+  const inputNilaiUrl = `${isAdmin ? '/admin' : '/guru'}/grades?semester=${semester}&class=${encodeURIComponent(selectedClass)}`;
+
   const currentCompleteness = useMemo(
-    () => evaluateRaporCompleteness(draft, settings),
-    [draft, settings]
+    () => evaluateRaporCompleteness(draft, effectiveSettings),
+    [draft, effectiveSettings]
   );
 
   const totalsKD = useMemo(
     () =>
       draft
-        ? computeTableTotals(settings.kompetensiDasar, draft.scoresKD || {}, classAverages.kd, settings.predicateRules)
+        ? computeTableTotals(effectiveSettings.kompetensiDasar, draft.scoresKD || {}, classAverages.kd, effectiveSettings.predicateRules)
         : null,
-    [draft, settings.kompetensiDasar, classAverages.kd, settings.predicateRules]
+    [draft, effectiveSettings.kompetensiDasar, classAverages.kd, effectiveSettings.predicateRules]
   );
 
   const totalsCK = useMemo(
     () =>
       draft
-        ? computeTableTotals(settings.ciriKhusus, draft.scoresCK || {}, classAverages.ck, settings.predicateRules)
+        ? computeTableTotals(effectiveSettings.ciriKhusus, draft.scoresCK || {}, classAverages.ck, effectiveSettings.predicateRules)
         : null,
-    [draft, settings.ciriKhusus, classAverages.ck, settings.predicateRules]
+    [draft, effectiveSettings.ciriKhusus, classAverages.ck, effectiveSettings.predicateRules]
   );
+
+  // Helper ringkasan komponen nilai dari Input Nilai (Tugas, UH, UTS, UAS) untuk satu mapel
+  const getSubjectBreakdownText = (subjectName: string): string => {
+    if (!draft) return '';
+    const stuGrades = gradesByStudentMap[draft.studentId];
+    if (!stuGrades) return '';
+    const matchedEntry = Object.entries(stuGrades).find(([k]) => areSubjectNamesEquivalent(k, subjectName));
+    if (!matchedEntry) return '';
+    const g = matchedEntry[1] || {};
+    const countArr = (raw: any) => {
+      if (Array.isArray(raw)) return raw.filter((v) => String(v ?? '').trim() !== '').length;
+      if (raw !== undefined && raw !== null && String(raw).trim() !== '') return 1;
+      return 0;
+    };
+    const tCount = countArr(g.tugas);
+    const uhCount = countArr(g.ulanganHarian);
+    const hasPts = (g.pts !== undefined && g.pts !== null && String(g.pts).trim() !== '') || (g.uts !== undefined && g.uts !== null && String(g.uts).trim() !== '');
+    const hasPas = (g.pas !== undefined && g.pas !== null && String(g.pas).trim() !== '') || (g.uas !== undefined && g.uas !== null && String(g.uas).trim() !== '');
+    const parts: string[] = [];
+    if (tCount > 0) parts.push(`${tCount} Tugas`);
+    if (uhCount > 0) parts.push(`${uhCount} UH`);
+    if (hasPts) parts.push('UTS');
+    if (hasPas) parts.push('UAS');
+    return parts.join(' · ');
+  };
 
   const renderScoreInput = (
     group: 'kd' | 'ck',
@@ -892,39 +1050,28 @@ export default function RaporModule({ section }: RaporModuleProps) {
     const entry = map?.[subjectId] || { kkm: defaultKkm, nilai: '' };
     const kkmVal = entry.kkm === undefined ? defaultKkm : entry.kkm;
     const nilaiVal = entry.nilai === undefined ? '' : entry.nilai;
-    const pred = computePredicate(nilaiVal, settings.predicateRules);
+    const hasScore = nilaiVal !== '' && nilaiVal !== null && !Number.isNaN(Number(nilaiVal));
+    const pred = computePredicate(nilaiVal, effectiveSettings.predicateRules);
     const cAvg = group === 'kd' ? classAverages.kd[subjectId] : classAverages.ck[subjectId];
-    const isInvalid =
-      nilaiVal !== '' && (Number.isNaN(Number(nilaiVal)) || Number(nilaiVal) < 0 || Number(nilaiVal) > 100);
 
-    const setField = (field: 'kkm' | 'nilai', raw: string) => {
-      const normalized = raw.replace(',', '.');
-      const rawNum = parseFloat(normalized);
+    const setKkmField = (raw: string) => {
+      const rawNum = parseFloat(raw.replace(',', '.'));
       const parsed: number | '' =
-        normalized.trim() === ''
+        raw.trim() === ''
           ? ''
           : Number.isNaN(rawNum)
             ? ''
-            : Math.round((Math.min(100, Math.max(0, rawNum)) + Number.EPSILON) * 100) / 100;
+            : Math.round(Math.min(100, Math.max(0, rawNum)));
       updateDraft((prev) => {
         const curMap = group === 'kd' ? prev.scoresKD : prev.scoresCK;
         const curEntry = curMap?.[subjectId] || { kkm: defaultKkm, nilai: '' };
         const nextMap = {
           ...curMap,
-          [subjectId]: { ...curEntry, [field]: raw.trim() === '' ? '' : parsed },
+          [subjectId]: { ...curEntry, kkm: raw.trim() === '' ? '' : parsed },
         };
-        const overrideKey = `${group}:${subjectId}`;
-        const prevOverrides = new Set(prev.manualOverrides || []);
-        if (field === 'nilai') {
-          if (raw.trim() === '') {
-            prevOverrides.delete(overrideKey);
-          } else {
-            prevOverrides.add(overrideKey);
-          }
-        }
         return group === 'kd'
-          ? { ...prev, scoresKD: nextMap, manualOverrides: Array.from(prevOverrides) }
-          : { ...prev, scoresCK: nextMap, manualOverrides: Array.from(prevOverrides) };
+          ? { ...prev, scoresKD: nextMap }
+          : { ...prev, scoresCK: nextMap };
       });
     };
 
@@ -937,26 +1084,21 @@ export default function RaporModule({ section }: RaporModuleProps) {
             max={100}
             disabled={isLocked}
             value={kkmVal}
-            onChange={(e) => setField('kkm', e.target.value)}
+            onChange={(e) => setKkmField(e.target.value)}
             className="w-16 px-2 py-1.5 text-center text-sm tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-60"
           />
         </td>
         <td className="px-2 py-1.5 text-center border-r border-slate-200 dark:border-slate-800">
-          <input
-            type="number"
-            step="0.01"
-            min={0}
-            max={100}
-            disabled={isLocked}
-            placeholder="-"
-            value={nilaiVal}
-            onChange={(e) => setField('nilai', e.target.value)}
-            className={`w-20 px-2 py-1.5 text-center text-sm font-semibold tabular-nums rounded-md border focus:outline-none focus:ring-2 disabled:opacity-60 ${
-              isInvalid
-                ? 'border-rose-500 bg-rose-50 text-rose-700 focus:ring-rose-500'
-                : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:ring-indigo-500'
+          <div
+            className={`inline-flex items-center justify-center min-w-[4.5rem] px-2.5 py-1.5 rounded-md text-sm font-bold tabular-nums border ${
+              hasScore
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                : 'bg-slate-50 dark:bg-slate-900 text-slate-400 border-slate-200 dark:border-slate-800'
             }`}
-          />
+            title="Diisi otomatis dari rata-rata menu Input Nilai (Tugas, UH, UTS, UAS)"
+          >
+            {hasScore ? formatScoreId(Number(nilaiVal)) : '-'}
+          </div>
         </td>
         <td className="px-2 py-1.5 text-center text-sm font-semibold border-r border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200">
           {pred}
@@ -1371,16 +1513,16 @@ export default function RaporModule({ section }: RaporModuleProps) {
             {(
               [
                 { to: 'data', title: 'Data Rapor Siswa', desc: 'Lihat daftar seluruh siswa, status draft/final & unduh PDF' },
-                { to: 'nilai', title: 'Input Nilai Mapel', desc: 'Kompetensi Dasar, Muatan Lokal & Ciri Khusus PAI' },
+                { to: 'nilai', title: 'Nilai Mapel (Otomatis)', desc: 'Terisi otomatis dari menu Input Nilai (Tugas, UH, UTS, UAS)' },
                 { to: 'kehadiran', title: 'Kehadiran Siswa', desc: 'Sakit, Izin, Alpa atau tarik dari data presensi' },
                 { to: 'akhlak', title: 'Akhlak & Karakter', desc: 'Sikap, kedisiplinan, tanggung jawab & kesopanan' },
-                { to: 'hafalan', title: "Hafalan Al-Qur'an", desc: 'Kelancaran, tajwid, makhraj, adab & kebersihan' },
                 { to: 'catatan', title: 'Catatan Wali Kelas', desc: 'Tulis catatan perkembangan & detail pengesahan' },
                 {
                   to: 'kenaikan',
                   title: 'Keputusan Kenaikan',
                   desc: semester === '2' ? 'Aktif untuk Semester 2 (Genap)' : 'Hanya aktif pada Semester 2 (Genap)',
                 },
+                { to: 'cetak', title: 'Pratinjau & Cetak', desc: 'Atur ukuran TTD, cek 1 halaman & unduh PDF A4/F4' },
                 { to: 'arsip', title: 'Arsip Rapor', desc: 'Dokumen final terlindungi snapshot tanda tangan' },
               ] as Array<{ to: RaporSection; title: string; desc: string }>
             ).map((card) => (
@@ -1610,20 +1752,35 @@ export default function RaporModule({ section }: RaporModuleProps) {
                 className="w-full px-2.5 py-1 text-sm tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md disabled:opacity-60"
               />
             </div>
-            <div className="flex flex-col items-start md:items-end justify-end gap-1">
-              <button
-                type="button"
-                disabled={isLocked || pulling}
-                onClick={handlePullGrades}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 rounded-lg cursor-pointer disabled:opacity-50"
-              >
-                {pulling ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                <span>Sinkron Ulang Semua Nilai</span>
-              </button>
+            <div className="flex flex-col items-start md:items-end justify-end gap-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <Link
+                  to={inputNilaiUrl}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg shadow-2xs transition-colors"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  <span>Input / Ubah Nilai (Sem {semester})</span>
+                </Link>
+                <button
+                  type="button"
+                  disabled={isLocked || pulling}
+                  onClick={handlePullGrades}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  {pulling ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                  <span>Refresh</span>
+                </button>
+              </div>
               <span className="text-[11px] text-emerald-700 dark:text-emerald-400">
-                Otomatis terisi rata-rata semua nilai (Tugas, UH, PTS, PAS) · maks 2 desimal
+                Otomatis dari rata-rata Tugas, UH, UTS, UAS Semester {semester} (maks 2 desimal)
               </span>
             </div>
+          </div>
+
+          <div className="bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/70 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-indigo-900 dark:text-indigo-200">
+            <span>
+              <strong>Mode Otomatis Aktif:</strong> Guru tidak perlu mengisi nilai rapor secara manual di sini. Semua nilai <strong>Tugas, UH, UTS, UAS</strong> (termasuk hasil <strong>Tugas Online</strong> &amp; <strong>Koreksi Foto Soal</strong>) pada menu <em>Input Nilai (Sem 1 &amp; 2)</em> langsung dirata-ratakan ke tabel rapor ini.
+            </span>
           </div>
 
           {/* Tabel A: Pengembangan Kompetensi Dasar */}
@@ -1633,7 +1790,7 @@ export default function RaporModule({ section }: RaporModuleProps) {
                 A. Pengembangan Kompetensi Dasar
               </h2>
               <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                Rentang nilai 0 – 100 (kosongkan jika mapel belum dinilai)
+                {effectiveSettings.kompetensiDasar.length} baris · terhubung dengan daftar mapel kelas
               </span>
             </div>
             <div className="overflow-x-auto">
@@ -1643,13 +1800,13 @@ export default function RaporModule({ section }: RaporModuleProps) {
                     <th className="px-3 py-2.5 w-12 text-center border-r border-slate-200 dark:border-slate-800">No</th>
                     <th className="px-3 py-2.5 border-r border-slate-200 dark:border-slate-800">Mata Pelajaran</th>
                     <th className="px-2 py-2.5 w-24 text-center border-r border-slate-200 dark:border-slate-800">KKM</th>
-                    <th className="px-2 py-2.5 w-28 text-center border-r border-slate-200 dark:border-slate-800">Nilai Angka</th>
+                    <th className="px-2 py-2.5 w-28 text-center border-r border-slate-200 dark:border-slate-800">Nilai Otomatis</th>
                     <th className="px-2 py-2.5 w-20 text-center border-r border-slate-200 dark:border-slate-800">Predikat</th>
                     <th className="px-2 py-2.5 w-28 text-center">Rata-rata Kelas</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
-                  {settings.kompetensiDasar.map((item, idx) => {
+                  {effectiveSettings.kompetensiDasar.map((item, idx) => {
                     if (item.isGroup && item.children && item.children.length > 0) {
                       return (
                         <React.Fragment key={item.id}>
@@ -1661,25 +1818,39 @@ export default function RaporModule({ section }: RaporModuleProps) {
                               {item.name}
                             </td>
                           </tr>
-                          {item.children.map((ch) => (
-                            <tr key={ch.id}>
-                              <td className="px-3 py-1.5 border-r border-slate-200 dark:border-slate-800" />
-                              <td className="px-3 py-1.5 pl-6 border-r border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300">
-                                {ch.label}. {ch.name}
-                              </td>
-                              {renderScoreInput('kd', ch.id, ch.defaultKkm)}
-                            </tr>
-                          ))}
+                          {item.children.map((ch) => {
+                            const breakdown = getSubjectBreakdownText(ch.name);
+                            return (
+                              <tr key={ch.id}>
+                                <td className="px-3 py-1.5 border-r border-slate-200 dark:border-slate-800" />
+                                <td className="px-3 py-1.5 pl-6 border-r border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300">
+                                  <div>{ch.label}. {ch.name}</div>
+                                  {breakdown && (
+                                    <div className="text-[10px] text-emerald-600 dark:text-emerald-400 font-medium">
+                                      Sumber: {breakdown}
+                                    </div>
+                                  )}
+                                </td>
+                                {renderScoreInput('kd', ch.id, ch.defaultKkm)}
+                              </tr>
+                            );
+                          })}
                         </React.Fragment>
                       );
                     }
+                    const breakdown = getSubjectBreakdownText(item.name);
                     return (
                       <tr key={item.id}>
                         <td className="px-3 py-1.5 text-center tabular-nums border-r border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
                           {idx + 1}
                         </td>
                         <td className="px-3 py-1.5 border-r border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200">
-                          {item.name}
+                          <div>{item.name}</div>
+                          {breakdown && (
+                            <div className="text-[10px] text-emerald-600 dark:text-emerald-400 font-medium">
+                              Sumber: {breakdown}
+                            </div>
+                          )}
                         </td>
                         {renderScoreInput('kd', item.id, item.defaultKkm)}
                       </tr>
@@ -1739,23 +1910,31 @@ export default function RaporModule({ section }: RaporModuleProps) {
                     <th className="px-3 py-2.5 w-12 text-center border-r border-slate-200 dark:border-slate-800">No</th>
                     <th className="px-3 py-2.5 border-r border-slate-200 dark:border-slate-800">Mata Pelajaran</th>
                     <th className="px-2 py-2.5 w-24 text-center border-r border-slate-200 dark:border-slate-800">KKM</th>
-                    <th className="px-2 py-2.5 w-28 text-center border-r border-slate-200 dark:border-slate-800">Nilai Angka</th>
+                    <th className="px-2 py-2.5 w-28 text-center border-r border-slate-200 dark:border-slate-800">Nilai Otomatis</th>
                     <th className="px-2 py-2.5 w-20 text-center border-r border-slate-200 dark:border-slate-800">Predikat</th>
                     <th className="px-2 py-2.5 w-28 text-center">Rata-rata Kelas</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
-                  {settings.ciriKhusus.map((item, idx) => (
-                    <tr key={item.id}>
-                      <td className="px-3 py-1.5 text-center tabular-nums border-r border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
-                        {idx + 1}
-                      </td>
-                      <td className="px-3 py-1.5 border-r border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200">
-                        {item.name}
-                      </td>
-                      {renderScoreInput('ck', item.id, item.defaultKkm)}
-                    </tr>
-                  ))}
+                  {effectiveSettings.ciriKhusus.map((item, idx) => {
+                    const breakdown = getSubjectBreakdownText(item.name);
+                    return (
+                      <tr key={item.id}>
+                        <td className="px-3 py-1.5 text-center tabular-nums border-r border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
+                          {idx + 1}
+                        </td>
+                        <td className="px-3 py-1.5 border-r border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200">
+                          <div>{item.name}</div>
+                          {breakdown && (
+                            <div className="text-[10px] text-emerald-600 dark:text-emerald-400 font-medium">
+                              Sumber: {breakdown}
+                            </div>
+                          )}
+                        </td>
+                        {renderScoreInput('ck', item.id, item.defaultKkm)}
+                      </tr>
+                    );
+                  })}
 
                   <tr className="bg-slate-50 dark:bg-slate-950 font-semibold text-sm border-t border-slate-200 dark:border-slate-700">
                     <td colSpan={2} className="px-3 py-2.5 text-center border-r border-slate-200 dark:border-slate-800">
@@ -1951,77 +2130,6 @@ export default function RaporModule({ section }: RaporModuleProps) {
             </button>
             <button
               type="button"
-              onClick={() => navigate(`${basePath}/hafalan`)}
-              className="inline-flex items-center gap-1 text-sm font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-            >
-              Lanjut ke Hafalan Al-Qur&apos;an <ChevronRight className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* ================================================================= */}
-      {/* 6. PENILAIAN HAFALAN AL-QUR'AN                                    */}
-      {/* ================================================================= */}
-      {section === 'hafalan' && draft && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 md:p-6 space-y-5">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Penguasaan Hafalan Al-Qur&apos;an — {draft.studentName}
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Pilih predikat kelancaran, tajwid, makhraj, adab membaca{settings.includeKebersihan ? ', serta kebersihan & kerapian' : ''}.
-            </p>
-          </div>
-
-          <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-            {activeHafalanAspects.map((asp) => {
-              const current = draft.hafalan?.[asp] || '';
-              return (
-                <div
-                  key={asp}
-                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3.5"
-                >
-                  <span className="text-sm font-medium text-slate-800 dark:text-slate-100">
-                    {asp}
-                  </span>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {settings.aspectPredicates.map((pred) => (
-                      <button
-                        key={pred.code}
-                        type="button"
-                        disabled={isLocked}
-                        onClick={() =>
-                          updateDraft((p) => ({
-                            ...p,
-                            hafalan: { ...p.hafalan, [asp]: current === pred.code ? '' : pred.code },
-                          }))
-                        }
-                        className={`px-3.5 py-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer disabled:opacity-60 ${
-                          current === pred.code
-                            ? 'bg-indigo-600 border-indigo-600 text-white'
-                            : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                        }`}
-                      >
-                        {pred.code} · {pred.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          <div className="flex justify-between pt-2 border-t border-slate-100 dark:border-slate-800">
-            <button
-              type="button"
-              onClick={() => navigate(`${basePath}/akhlak`)}
-              className="inline-flex items-center gap-1 text-sm text-slate-600 dark:text-slate-400 hover:underline cursor-pointer"
-            >
-              <ChevronLeft className="w-4 h-4" /> Kembali ke Akhlak
-            </button>
-            <button
-              type="button"
               onClick={() => navigate(`${basePath}/catatan`)}
               className="inline-flex items-center gap-1 text-sm font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
             >
@@ -2204,10 +2312,10 @@ export default function RaporModule({ section }: RaporModuleProps) {
             <div className="flex justify-between pt-2 border-t border-slate-100 dark:border-slate-800">
               <button
                 type="button"
-                onClick={() => navigate(`${basePath}/hafalan`)}
+                onClick={() => navigate(`${basePath}/akhlak`)}
                 className="inline-flex items-center gap-1 text-sm text-slate-600 dark:text-slate-400 hover:underline cursor-pointer"
               >
-                <ChevronLeft className="w-4 h-4" /> Kembali ke Hafalan
+                <ChevronLeft className="w-4 h-4" /> Kembali ke Akhlak
               </button>
               <button
                 type="button"
@@ -2449,6 +2557,18 @@ export default function RaporModule({ section }: RaporModuleProps) {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                onClick={() => setShowQuickSigPanel((v) => !v)}
+                className={`inline-flex items-center gap-2 px-3 py-2 text-xs sm:text-sm font-medium rounded-lg border cursor-pointer whitespace-nowrap transition-colors ${
+                  showQuickSigPanel
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700'
+                    : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                <PenTool className="w-4 h-4" />
+                <span>Ukuran TTD</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => handleDirectPrint(paperSize)}
                 className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 rounded-lg cursor-pointer whitespace-nowrap"
               >
@@ -2471,9 +2591,198 @@ export default function RaporModule({ section }: RaporModuleProps) {
             </div>
           </div>
 
+          {/* Panel Cepat Atur Ukuran Tanda Tangan Langsung pada Pratinjau */}
+          {showQuickSigPanel && (
+            <div className="no-print bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800/70 rounded-xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    Atur Ukuran &amp; Posisi Tanda Tangan Langsung
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Geser slider untuk melihat perubahan nyata langsung pada lembar rapor di bawah, lalu klik Simpan agar otomatis dipakai pada PDF.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Link
+                    to={`${basePath}/tanda-tangan`}
+                    className="px-2.5 py-1.5 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
+                  >
+                    Upload / Edit TTD Lengkap
+                  </Link>
+                  <button
+                    type="button"
+                    disabled={savingQuickSig || (!quickWaliOverride && !quickPrincipalOverride)}
+                    onClick={handleSaveQuickSignatureSizes}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg cursor-pointer"
+                  >
+                    {savingQuickSig ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                    <span>Simpan Ukuran TTD</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {/* Kepala Sekolah */}
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
+                  <div className="flex items-center justify-between text-xs font-bold text-slate-800 dark:text-slate-100">
+                    <span>Kepala Sekolah / Madrasah</span>
+                    {!activeSignatures.principal?.imageUrl && (
+                      <span className="text-[10px] font-normal text-amber-600">Belum diunggah</span>
+                    )}
+                  </div>
+                  {activeSignatures.principal?.imageUrl ? (() => {
+                    const cur = quickPrincipalOverride || {
+                      widthMm: activeSignatures.principal.widthMm || 36,
+                      heightMm: activeSignatures.principal.heightMm || 24,
+                      offsetX: activeSignatures.principal.offsetX || 0,
+                      offsetY: activeSignatures.principal.offsetY || 0,
+                    };
+                    const setP = (patch: Partial<typeof cur>) =>
+                      setQuickPrincipalOverride({ ...cur, ...patch });
+                    return (
+                      <div className="space-y-2 text-[11px]">
+                        <div>
+                          <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                            <span>Lebar TTD</span>
+                            <span className="font-semibold tabular-nums">{cur.widthMm} mm</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={16}
+                            max={75}
+                            step={1}
+                            value={cur.widthMm}
+                            onChange={(e) => {
+                              const w = Number(e.target.value);
+                              const ar = activeSignatures.principal?.aspectRatio || 1.8;
+                              setP({ widthMm: w, heightMm: Math.min(44, Math.max(10, Math.round(w / Math.max(0.5, ar)))) });
+                            }}
+                            className="w-full accent-indigo-600"
+                          />
+                        </div>
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                              <span>Tinggi Maks</span>
+                              <span className="font-semibold tabular-nums">{cur.heightMm} mm</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={10}
+                              max={44}
+                              step={1}
+                              value={cur.heightMm}
+                              onChange={(e) => setP({ heightMm: Number(e.target.value) })}
+                              className="w-full accent-indigo-600"
+                            />
+                          </div>
+                          <div>
+                            <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                              <span>Geser Vertikal</span>
+                              <span className="font-semibold tabular-nums">{cur.offsetY > 0 ? `+${cur.offsetY}` : cur.offsetY} mm</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-18}
+                              max={18}
+                              step={0.5}
+                              value={cur.offsetY}
+                              onChange={(e) => setP({ offsetY: Number(e.target.value) })}
+                              className="w-full accent-indigo-600"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })() : (
+                    <p className="text-[11px] text-slate-500">Unggah TTD Kepala Sekolah di menu Tanda Tangan Rapor terlebih dahulu.</p>
+                  )}
+                </div>
+
+                {/* Wali Kelas */}
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
+                  <div className="flex items-center justify-between text-xs font-bold text-slate-800 dark:text-slate-100">
+                    <span>Wali Kelas ({selectedClass})</span>
+                    {!activeSignatures.wali?.imageUrl && (
+                      <span className="text-[10px] font-normal text-amber-600">Belum diunggah</span>
+                    )}
+                  </div>
+                  {activeSignatures.wali?.imageUrl ? (() => {
+                    const cur = quickWaliOverride || {
+                      widthMm: activeSignatures.wali.widthMm || 36,
+                      heightMm: activeSignatures.wali.heightMm || 24,
+                      offsetX: activeSignatures.wali.offsetX || 0,
+                      offsetY: activeSignatures.wali.offsetY || 0,
+                    };
+                    const setW = (patch: Partial<typeof cur>) =>
+                      setQuickWaliOverride({ ...cur, ...patch });
+                    return (
+                      <div className="space-y-2 text-[11px]">
+                        <div>
+                          <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                            <span>Lebar TTD</span>
+                            <span className="font-semibold tabular-nums">{cur.widthMm} mm</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={16}
+                            max={75}
+                            step={1}
+                            value={cur.widthMm}
+                            onChange={(e) => {
+                              const w = Number(e.target.value);
+                              const ar = activeSignatures.wali?.aspectRatio || 1.8;
+                              setW({ widthMm: w, heightMm: Math.min(44, Math.max(10, Math.round(w / Math.max(0.5, ar)))) });
+                            }}
+                            className="w-full accent-indigo-600"
+                          />
+                        </div>
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                              <span>Tinggi Maks</span>
+                              <span className="font-semibold tabular-nums">{cur.heightMm} mm</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={10}
+                              max={44}
+                              step={1}
+                              value={cur.heightMm}
+                              onChange={(e) => setW({ heightMm: Number(e.target.value) })}
+                              className="w-full accent-indigo-600"
+                            />
+                          </div>
+                          <div>
+                            <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                              <span>Geser Vertikal</span>
+                              <span className="font-semibold tabular-nums">{cur.offsetY > 0 ? `+${cur.offsetY}` : cur.offsetY} mm</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-18}
+                              max={18}
+                              step={0.5}
+                              value={cur.offsetY}
+                              onChange={(e) => setW({ offsetY: Number(e.target.value) })}
+                              className="w-full accent-indigo-600"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })() : (
+                    <p className="text-[11px] text-slate-500">Unggah TTD Wali Kelas di menu Tanda Tangan Rapor terlebih dahulu.</p>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Info template aktif */}
           <p className="no-print text-xs text-slate-500 dark:text-slate-400 text-center">
-            Pratinjau identik dengan PDF vektor · Kertas <strong>{paperSize}</strong> Portrait · Template{' '}
+            Pratinjau identik dengan PDF vektor (1 halaman otomatis) · Kertas <strong>{paperSize}</strong> Portrait · Template{' '}
             <strong>
               {draft.semester === '2'
                 ? 'Semester 2 (Genap) — menampilkan E. Keputusan'
@@ -2487,11 +2796,11 @@ export default function RaporModule({ section }: RaporModuleProps) {
             <RaporDocumentView
               id="rapor-active-print-sheet"
               record={draft}
-              settings={settings}
+              settings={effectiveSettings}
               classAvgKD={classAverages.kd}
               classAvgCK={classAverages.ck}
-              waliSignature={activeSignatures.wali}
-              principalSignature={activeSignatures.principal}
+              waliSignature={previewWaliSignature}
+              principalSignature={previewPrincipalSignature}
               paperSize={paperSize}
               respectFinalSnapshot={true}
               scale={previewScale}

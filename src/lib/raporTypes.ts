@@ -610,9 +610,6 @@ export function evaluateRaporCompleteness(
 } {
   const flatKD = flattenSubjectIds(settings.kompetensiDasar);
   const flatCK = flattenSubjectIds(settings.ciriKhusus);
-  const hafalanList = settings.includeKebersihan
-    ? [...settings.hafalanAspects, 'Kebersihan']
-    : settings.hafalanAspects;
 
   if (!record) {
     return {
@@ -639,7 +636,6 @@ export function evaluateRaporCompleteness(
   }
 
   const akhlakFilled = settings.akhlakAspects.filter((a) => Boolean(record.akhlak?.[a]?.trim())).length;
-  const hafalanFilled = hafalanList.filter((h) => Boolean(record.hafalan?.[h]?.trim())).length;
   const hasAttendance =
     record.kehadiran?.sakit !== '' || record.kehadiran?.izin !== '' || record.kehadiran?.alpa !== '';
   const hasCatatan = Boolean(record.catatanWaliKelas?.trim());
@@ -647,10 +643,9 @@ export function evaluateRaporCompleteness(
   const hasKeputusan = !needsKeputusan || record.keputusan?.status === 'naik' || record.keputusan?.status === 'tinggal';
 
   const missingItems: string[] = [];
-  if (kdFilled === 0) missingItems.push('Nilai Pengembangan Kompetensi Dasar belum ada yang diisi');
-  if (ckFilled === 0) missingItems.push('Nilai Mata Pelajaran Ciri Khusus belum ada yang diisi');
+  if (flatKD.length > 0 && kdFilled === 0) missingItems.push('Nilai Pengembangan Kompetensi Dasar belum ada yang diisi');
+  if (flatCK.length > 0 && ckFilled === 0) missingItems.push('Nilai Mata Pelajaran Ciri Khusus belum ada yang diisi');
   if (akhlakFilled === 0) missingItems.push('Penilaian Akhlak belum diisi');
-  if (hafalanFilled === 0) missingItems.push('Penilaian Penguasaan Hafalan belum diisi');
   if (!hasCatatan) missingItems.push('Catatan Wali Kelas belum diisi');
   if (needsKeputusan && !hasKeputusan) missingItems.push('Keputusan Kenaikan Kelas (Semester 2) belum dipilih');
 
@@ -674,13 +669,12 @@ export function evaluateRaporCompleteness(
     }
   }
 
-  const totalChecks = 5 + (needsKeputusan ? 1 : 0);
+  const totalChecks = 4 + (needsKeputusan ? 1 : 0);
   let score = 0;
-  if (kdFilled > 0) score += Math.min(1, kdFilled / Math.max(1, flatKD.length * 0.5));
-  if (ckFilled > 0) score += Math.min(1, ckFilled / Math.max(1, flatCK.length * 0.5));
+  if (flatKD.length === 0 || kdFilled > 0) score += flatKD.length === 0 ? 1 : Math.min(1, kdFilled / Math.max(1, flatKD.length * 0.5));
+  if (flatCK.length === 0 || ckFilled > 0) score += flatCK.length === 0 ? 1 : Math.min(1, ckFilled / Math.max(1, flatCK.length * 0.5));
   if (hasAttendance) score += 0.5;
   if (akhlakFilled > 0) score += 0.5;
-  if (hafalanFilled > 0) score += 1;
   if (hasCatatan) score += 1;
   if (needsKeputusan && hasKeputusan) score += 1;
 

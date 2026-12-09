@@ -18,6 +18,13 @@ import { useAuth } from '../../contexts/AuthContext';
 import { logActivity } from '../../lib/activity';
 import { ALL_AVAILABLE_CLASSES, getClassVariants, sortStudentsAlphabetically } from '../../lib/schoolClasses';
 import {
+  buildSemesterGradeWriteFields,
+  extractSemesterGrades,
+  GradeSemester,
+  normalizeGradeSemester,
+  resolveActiveSchoolSemester
+} from '../../lib/gradeSync';
+import {
   DisplayAnswerStatus,
   RevisionLogEntry,
   OfflineAssessmentMetaEntry,
@@ -181,6 +188,7 @@ interface OfflineHistoryRecord {
   subject: string;
   assessmentCategory: AssessmentCategory;
   assessmentDate?: string;
+  semester?: GradeSemester;
   studentId: string;
   studentName: string;
   studentAbsen?: string;
@@ -282,6 +290,168 @@ function getTimestampMillis(val: any): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function isMedianOrAndroidWebView(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const winAny = window as unknown as Record<string, any>;
+  if (winAny.median || winAny.gonative || winAny.ReactNativeWebView || winAny.Capacitor) {
+    return true;
+  }
+  const ua = String(navigator.userAgent || '').toLowerCase();
+  return (
+    ua.includes('median') ||
+    ua.includes('gonative') ||
+    ua.includes('; wv)') ||
+    (ua.includes('android') && /version\/[\d.]+/.test(ua) && ua.includes('safari')) ||
+    (ua.includes('android') && ua.includes('wv'))
+  );
+}
+
+function readFileAsDataUrlSafe(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      if (result) resolve(result);
+      else reject(new Error('Gagal membaca data foto dari perangkat.'));
+    };
+    reader.onerror = () => reject(new Error('Gagal membaca file foto dari memori perangkat.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function dataUrlToBlobSafe(dataUrl: string, fallbackType = 'image/jpeg'): Blob | null {
+  try {
+    const parts = dataUrl.split(',');
+    if (parts.length < 2) return null;
+    const mimeMatch = parts[0].match(/:(.*?);/);
+    const mime = mimeMatch?.[1] || fallbackType;
+    const binary = atob(parts[1]);
+    const len = binary.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
+    return new Blob([bytes], { type: mime });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reliable image loader for Desktop, Android Chrome, and Median.co Android WebView.
+ * Tries `URL.createObjectURL` first; automatically falls back to `FileReader.readAsDataURL`
+ * when WebView rejects `content://` or ephemeral blob URLs.
+ */
+async function loadFileToImageElement(file: File): Promise<HTMLImageElement> {
+  const tryLoadSrc = (src: string, revokeAfter: boolean) =>
+    new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        if (revokeAfter) URL.revokeObjectURL(src);
+        if ((img.naturalWidth || img.width) > 0 && (img.naturalHeight || img.height) > 0) {
+          resolve(img);
+        } else {
+          reject(new Error('Dimensi foto tidak valid (0px).'));
+        }
+      };
+      img.onerror = () => {
+        if (revokeAfter) URL.revokeObjectURL(src);
+        reject(new Error('Gagal memuat gambar'));
+      };
+      img.src = src;
+    });
+
+  // Inside Android WebView/Median, FileReader works even when content:// blob handles expire
+  if (!isMedianOrAndroidWebView() && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    try {
+      const objUrl = URL.createObjectURL(file);
+      return await tryLoadSrc(objUrl, true);
+    } catch {
+      // Fall through to FileReader
+    }
+  }
+
+  try {
+    const dataUrl = await readFileAsDataUrlSafe(file);
+    return await tryLoadSrc(dataUrl, false);
+  } catch {
+    // Last attempt via createObjectURL if FileReader failed in WebView
+    const objUrl = URL.createObjectURL(file);
+    return await tryLoadSrc(objUrl, true);
+  }
+}
+
+function canvasToBoundedJpegDataUrl(
+  canvas: HTMLCanvasElement,
+  initialQuality: number,
+  maxDataUrlChars: number
+): string {
+  let q = initialQuality;
+  let out = canvas.toDataURL('image/jpeg', q);
+  while (out.length > maxDataUrlChars && q > 0.56) {
+    q = Math.max(0.54, Number((q - 0.08).toFixed(2)));
+    out = canvas.toDataURL('image/jpeg', q);
+  }
+  return out;
+}
+
+function canvasToBlobWithFallback(
+  canvas: HTMLCanvasElement,
+  dataUrl: string,
+  quality: number,
+  fallbackFile: Blob
+): Promise<Blob> {
+  return new Promise((resolve) => {
+    try {
+      canvas.toBlob(
+        (blob) => {
+          if (blob && blob.size > 0) {
+            resolve(blob);
+          } else {
+            resolve(dataUrlToBlobSafe(dataUrl) || fallbackFile);
+          }
+        },
+        'image/jpeg',
+        quality
+      );
+    } catch {
+      resolve(dataUrlToBlobSafe(dataUrl) || fallbackFile);
+    }
+  });
+}
+
+function postJsonViaXhr(
+  url: string,
+  jsonBody: string,
+  withCredentials: boolean,
+  timeoutMs: number
+): Promise<{ status: number; ok: boolean; contentType: string; text: string; redirected: boolean; url: string }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.withCredentials = withCredentials;
+    xhr.timeout = timeoutMs;
+    xhr.setRequestHeader('Content-Type', 'application/json');
+    xhr.setRequestHeader('Accept', 'application/json');
+    xhr.onload = () => {
+      const respUrl = xhr.responseURL || url;
+      resolve({
+        status: xhr.status || 0,
+        ok: xhr.status >= 200 && xhr.status < 300,
+        contentType: String(xhr.getResponseHeader('content-type') || '').toLowerCase(),
+        text: typeof xhr.responseText === 'string' ? xhr.responseText : '',
+        redirected: Boolean(respUrl && respUrl !== url),
+        url: respUrl
+      });
+    };
+    xhr.onerror = () => reject(new TypeError('Failed to fetch (XHR network error)'));
+    xhr.ontimeout = () => {
+      const err = new Error('Timeout');
+      (err as any).name = 'AbortError';
+      reject(err);
+    };
+    xhr.send(jsonBody);
+  });
+}
+
 async function generateOrientedImageData(
   file: File,
   deg: number,
@@ -289,55 +459,33 @@ async function generateOrientedImageData(
   quality = 0.9
 ): Promise<{ blob: Blob; dataUrl: string; width: number; height: number }> {
   const normalizedDeg = ((deg % 360) + 360) % 360;
+  const img = await loadFileToImageElement(file);
 
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    const url = URL.createObjectURL(file);
-    img.onload = () => {
-      const swap = normalizedDeg === 90 || normalizedDeg === 270;
-      const rawW = swap ? img.height : img.width;
-      const rawH = swap ? img.width : img.height;
-      const scale = rawW > maxWidth ? maxWidth / rawW : 1;
-      const outW = Math.max(1, Math.round(rawW * scale));
-      const outH = Math.max(1, Math.round(rawH * scale));
+  const swap = normalizedDeg === 90 || normalizedDeg === 270;
+  const rawW = swap ? img.height : img.width;
+  const rawH = swap ? img.width : img.height;
+  const scale = rawW > maxWidth ? maxWidth / rawW : 1;
+  const outW = Math.max(1, Math.round(rawW * scale));
+  const outH = Math.max(1, Math.round(rawH * scale));
 
-      const canvas = document.createElement('canvas');
-      canvas.width = outW;
-      canvas.height = outH;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        URL.revokeObjectURL(url);
-        reject(new Error('Canvas context unavailable'));
-        return;
-      }
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas context unavailable');
 
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, outW, outH);
-      ctx.translate(outW / 2, outH / 2);
-      ctx.rotate((normalizedDeg * Math.PI) / 180);
-      ctx.scale(scale, scale);
-      ctx.drawImage(img, -img.width / 2, -img.height / 2);
-      URL.revokeObjectURL(url);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, outW, outH);
+  ctx.translate(outW / 2, outH / 2);
+  ctx.rotate((normalizedDeg * Math.PI) / 180);
+  ctx.scale(scale, scale);
+  ctx.drawImage(img, -img.width / 2, -img.height / 2);
 
-      const dataUrl = canvas.toDataURL('image/jpeg', quality);
-      canvas.toBlob(
-        (blob) => {
-          if (blob) {
-            resolve({ blob, dataUrl, width: outW, height: outH });
-          } else {
-            resolve({ blob: file, dataUrl, width: outW, height: outH });
-          }
-        },
-        'image/jpeg',
-        quality
-      );
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error('Gagal memuat gambar'));
-    };
-    img.src = url;
-  });
+  // Keep payload comfortably under serverless 4.5MB limit on mobile/Median WebViews
+  const maxChars = isMedianOrAndroidWebView() ? 1_150_000 : 2_600_000;
+  const dataUrl = canvasToBoundedJpegDataUrl(canvas, quality, maxChars);
+  const blob = await canvasToBlobWithFallback(canvas, dataUrl, quality, file);
+  return { blob, dataUrl, width: outW, height: outH };
 }
 
 /**
@@ -363,179 +511,157 @@ async function prepareAiImageSinglePass(
   contrastStd: number;
 }> {
   const normalizedDeg = ((deg % 360) + 360) % 360;
+  const inWebView = isMedianOrAndroidWebView();
+  const effectiveMaxW = inWebView ? Math.min(maxWidth, 1220) : maxWidth;
+  const img = await loadFileToImageElement(file);
 
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    const url = URL.createObjectURL(file);
-    img.onload = () => {
-      const swap = normalizedDeg === 90 || normalizedDeg === 270;
-      const rawW = swap ? img.height : img.width;
-      const rawH = swap ? img.width : img.height;
-      const scale = rawW > maxWidth ? maxWidth / rawW : 1;
-      const outW = Math.max(1, Math.round(rawW * scale));
-      const outH = Math.max(1, Math.round(rawH * scale));
+  const swap = normalizedDeg === 90 || normalizedDeg === 270;
+  const rawW = swap ? img.height : img.width;
+  const rawH = swap ? img.width : img.height;
+  const scale = rawW > effectiveMaxW ? effectiveMaxW / rawW : 1;
+  const outW = Math.max(1, Math.round(rawW * scale));
+  const outH = Math.max(1, Math.round(rawH * scale));
 
-      const canvas = document.createElement('canvas');
-      canvas.width = outW;
-      canvas.height = outH;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        URL.revokeObjectURL(url);
-        reject(new Error('Canvas context unavailable'));
-        return;
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas context unavailable');
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, outW, outH);
+  ctx.translate(outW / 2, outH / 2);
+  ctx.rotate((normalizedDeg * Math.PI) / 180);
+  ctx.scale(scale, scale);
+  ctx.drawImage(img, -img.width / 2, -img.height / 2);
+
+  // Fast luminance & contrast sample on tiny 160px thumbnail (<2ms)
+  let avgLuma = 180;
+  let contrastStd = 55;
+  let lowP = 20;
+  let highP = 240;
+  try {
+    const sw = Math.min(160, outW);
+    const sh = Math.max(1, Math.round((outH / outW) * sw));
+    const sampleCanvas = document.createElement('canvas');
+    sampleCanvas.width = sw;
+    sampleCanvas.height = sh;
+    const sctx = sampleCanvas.getContext('2d');
+    if (sctx) {
+      sctx.drawImage(canvas, 0, 0, sw, sh);
+      const pixels = sctx.getImageData(0, 0, sw, sh).data;
+      const hist = new Uint32Array(256);
+      const total = sw * sh;
+      let sum = 0;
+      let sumSq = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        const y = Math.round(0.299 * pixels[i] + 0.587 * pixels[i + 1] + 0.114 * pixels[i + 2]);
+        hist[y]++;
+        sum += y;
+        sumSq += y * y;
       }
+      avgLuma = sum / Math.max(1, total);
+      contrastStd = Math.sqrt(Math.max(0, sumSq / Math.max(1, total) - avgLuma * avgLuma));
 
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, outW, outH);
-      ctx.translate(outW / 2, outH / 2);
-      ctx.rotate((normalizedDeg * Math.PI) / 180);
-      ctx.scale(scale, scale);
-      ctx.drawImage(img, -img.width / 2, -img.height / 2);
-      URL.revokeObjectURL(url);
-
-      // Fast luminance & contrast sample on tiny 160px thumbnail (<2ms)
-      let avgLuma = 180;
-      let contrastStd = 55;
-      let lowP = 20;
-      let highP = 240;
-      try {
-        const sw = Math.min(160, outW);
-        const sh = Math.max(1, Math.round((outH / outW) * sw));
-        const sampleCanvas = document.createElement('canvas');
-        sampleCanvas.width = sw;
-        sampleCanvas.height = sh;
-        const sctx = sampleCanvas.getContext('2d');
-        if (sctx) {
-          sctx.drawImage(canvas, 0, 0, sw, sh);
-          const pixels = sctx.getImageData(0, 0, sw, sh).data;
-          const hist = new Uint32Array(256);
-          const total = sw * sh;
-          let sum = 0;
-          let sumSq = 0;
-          for (let i = 0; i < pixels.length; i += 4) {
-            const y = Math.round(0.299 * pixels[i] + 0.587 * pixels[i + 1] + 0.114 * pixels[i + 2]);
-            hist[y]++;
-            sum += y;
-            sumSq += y * y;
-          }
-          avgLuma = sum / Math.max(1, total);
-          contrastStd = Math.sqrt(Math.max(0, sumSq / Math.max(1, total) - avgLuma * avgLuma));
-
-          // 2nd & 98th percentile for safe gentle contrast stretch
-          const lowTarget = Math.floor(total * 0.02);
-          const highTarget = Math.floor(total * 0.98);
-          let acc = 0;
-          for (let b = 0; b < 256; b++) {
-            acc += hist[b];
-            if (acc >= lowTarget) {
-              lowP = b;
-              break;
-            }
-          }
-          acc = 0;
-          for (let b = 0; b < 256; b++) {
-            acc += hist[b];
-            if (acc >= highTarget) {
-              highP = b;
-              break;
-            }
-          }
+      // 2nd & 98th percentile for safe gentle contrast stretch
+      const lowTarget = Math.floor(total * 0.02);
+      const highTarget = Math.floor(total * 0.98);
+      let acc = 0;
+      for (let b = 0; b < 256; b++) {
+        acc += hist[b];
+        if (acc >= lowTarget) {
+          lowP = b;
+          break;
         }
-      } catch {
-        // Ignore sampling errors
       }
+      acc = 0;
+      for (let b = 0; b < 256; b++) {
+        acc += hist[b];
+        if (acc >= highTarget) {
+          highP = b;
+          break;
+        }
+      }
+    }
+  } catch {
+    // Ignore sampling errors
+  }
 
-      const originalDataUrl = canvas.toDataURL('image/jpeg', quality);
-      canvas.toBlob(
-        (origBlobRaw) => {
-          const originalBlob = origBlobRaw || file;
-          const span = highP - lowP;
-          const needsGentleBoost =
-            enableGentleEnhance &&
-            avgLuma >= 24 &&
-            span >= 28 &&
-            (avgLuma < 170 || contrastStd < 52 || highP < 218 || lowP > 42);
+  // Keep base64 comfortably under ~850KB JPEG in WebView/Median so Vercel 4.5MB limit & mobile networks never truncate JSON
+  const maxDataUrlChars = inWebView ? 1_150_000 : 2_200_000;
+  const originalDataUrl = canvasToBoundedJpegDataUrl(canvas, quality, maxDataUrlChars);
+  const originalBlob = await canvasToBlobWithFallback(canvas, originalDataUrl, quality, file);
 
-          if (!needsGentleBoost) {
-            resolve({
-              originalBlob,
-              originalDataUrl,
-              aiBlob: originalBlob,
-              aiDataUrl: originalDataUrl,
-              enhanced: false,
-              width: outW,
-              height: outH,
-              avgLuma,
-              contrastStd
-            });
-            return;
-          }
+  const span = highP - lowP;
+  const needsGentleBoost =
+    enableGentleEnhance &&
+    avgLuma >= 24 &&
+    span >= 28 &&
+    (avgLuma < 170 || contrastStd < 52 || highP < 218 || lowP > 42);
 
-          // Gentle non-destructive linear stretch blended 65% with original (preserves faint pencil X & ink hierarchy!)
-          try {
-            const enhCanvas = document.createElement('canvas');
-            enhCanvas.width = outW;
-            enhCanvas.height = outH;
-            const ectx = enhCanvas.getContext('2d');
-            if (!ectx) throw new Error('no ctx');
-            ectx.drawImage(canvas, 0, 0);
-            const imgData = ectx.getImageData(0, 0, outW, outH);
-            const d = imgData.data;
-            const blend = 0.62;
-            const invSpan = 242 / Math.max(30, span);
-            const lut = new Uint8ClampedArray(256);
-            for (let v = 0; v < 256; v++) {
-              const stretched = Math.min(255, Math.max(0, (v - lowP) * invSpan + 8));
-              lut[v] = Math.round(v * (1 - blend) + stretched * blend);
-            }
-            for (let i = 0; i < d.length; i += 4) {
-              d[i] = lut[d[i]];
-              d[i + 1] = lut[d[i + 1]];
-              d[i + 2] = lut[d[i + 2]];
-            }
-            ectx.putImageData(imgData, 0, 0);
-            const aiDataUrl = enhCanvas.toDataURL('image/jpeg', quality);
-            enhCanvas.toBlob(
-              (enhBlob) => {
-                resolve({
-                  originalBlob,
-                  originalDataUrl,
-                  aiBlob: enhBlob || originalBlob,
-                  aiDataUrl,
-                  enhanced: Boolean(enhBlob),
-                  width: outW,
-                  height: outH,
-                  avgLuma,
-                  contrastStd
-                });
-              },
-              'image/jpeg',
-              quality
-            );
-          } catch {
-            resolve({
-              originalBlob,
-              originalDataUrl,
-              aiBlob: originalBlob,
-              aiDataUrl: originalDataUrl,
-              enhanced: false,
-              width: outW,
-              height: outH,
-              avgLuma,
-              contrastStd
-            });
-          }
-        },
-        'image/jpeg',
-        quality
-      );
+  if (!needsGentleBoost) {
+    return {
+      originalBlob,
+      originalDataUrl,
+      aiBlob: originalBlob,
+      aiDataUrl: originalDataUrl,
+      enhanced: false,
+      width: outW,
+      height: outH,
+      avgLuma,
+      contrastStd
     };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error('Gagal memuat gambar'));
+  }
+
+  // Gentle non-destructive linear stretch blended 62% with original (preserves faint pencil X & ink hierarchy!)
+  try {
+    const enhCanvas = document.createElement('canvas');
+    enhCanvas.width = outW;
+    enhCanvas.height = outH;
+    const ectx = enhCanvas.getContext('2d');
+    if (!ectx) throw new Error('no ctx');
+    ectx.drawImage(canvas, 0, 0);
+    const imgData = ectx.getImageData(0, 0, outW, outH);
+    const d = imgData.data;
+    const blend = 0.62;
+    const invSpan = 242 / Math.max(30, span);
+    const lut = new Uint8ClampedArray(256);
+    for (let v = 0; v < 256; v++) {
+      const stretched = Math.min(255, Math.max(0, (v - lowP) * invSpan + 8));
+      lut[v] = Math.round(v * (1 - blend) + stretched * blend);
+    }
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = lut[d[i]];
+      d[i + 1] = lut[d[i + 1]];
+      d[i + 2] = lut[d[i + 2]];
+    }
+    ectx.putImageData(imgData, 0, 0);
+    const aiDataUrl = canvasToBoundedJpegDataUrl(enhCanvas, quality, maxDataUrlChars);
+    const aiBlob = await canvasToBlobWithFallback(enhCanvas, aiDataUrl, quality, originalBlob);
+    return {
+      originalBlob,
+      originalDataUrl,
+      aiBlob,
+      aiDataUrl,
+      enhanced: true,
+      width: outW,
+      height: outH,
+      avgLuma,
+      contrastStd
     };
-    img.src = url;
-  });
+  } catch {
+    return {
+      originalBlob,
+      originalDataUrl,
+      aiBlob: originalBlob,
+      aiDataUrl: originalDataUrl,
+      enhanced: false,
+      width: outW,
+      height: outH,
+      avgLuma,
+      contrastStd
+    };
+  }
 }
 
 async function cropEvidenceThumbnails(
@@ -546,7 +672,12 @@ async function cropEvidenceThumbnails(
 
   return new Promise((resolve) => {
     const img = new Image();
-    img.crossOrigin = 'anonymous';
+    const isLocalUrl =
+      orientedImageUrl.startsWith('data:') || orientedImageUrl.startsWith('blob:');
+    // Android WebViews can refuse loading `data:`/`blob:` images if crossOrigin='anonymous' is set
+    if (!isLocalUrl) {
+      img.crossOrigin = 'anonymous';
+    }
     img.onload = () => {
       const iw = img.naturalWidth || img.width;
       const ih = img.naturalHeight || img.height;
@@ -564,28 +695,39 @@ async function cropEvidenceThumbnails(
 
       const updated = items.map((item) => {
         if (!item.bbox) return item;
-        const padX = 28;
-        const padY = 20;
+        const rowW = Math.max(20, item.bbox.xmax - item.bbox.xmin);
+        const rowH = Math.max(6, item.bbox.ymax - item.bbox.ymin);
+
+        // Proportional tight vertical padding so adjacent rows (e.g. No. 30 under No. 29) do NOT take over the crop!
+        const padY =
+          item.type === 'essay'
+            ? Math.min(18, Math.max(4, Math.round(rowH * 0.18)))
+            : Math.min(7, Math.max(2, Math.round(rowH * 0.14)));
+        // Slightly more padding on the left so the printed question number is ALWAYS clearly visible
+        const padLeft = Math.min(28, Math.max(10, Math.round(rowW * 0.08)));
+        const padRight = Math.min(18, Math.max(6, Math.round(rowW * 0.05)));
+
         const ymin = Math.max(0, item.bbox.ymin - padY);
-        const xmin = Math.max(0, item.bbox.xmin - padX);
+        const xmin = Math.max(0, item.bbox.xmin - padLeft);
         const ymax = Math.min(1000, item.bbox.ymax + padY);
-        const xmax = Math.min(1000, item.bbox.xmax + padX);
+        const xmax = Math.min(1000, item.bbox.xmax + padRight);
 
-        const sx = Math.floor((xmin / 1000) * iw);
-        const sy = Math.floor((ymin / 1000) * ih);
-        const sw = Math.max(40, Math.floor(((xmax - xmin) / 1000) * iw));
-        const sh = Math.max(24, Math.floor(((ymax - ymin) / 1000) * ih));
+        const sx = Math.max(0, Math.floor((xmin / 1000) * iw));
+        const sy = Math.max(0, Math.floor((ymin / 1000) * ih));
+        const sw = Math.min(iw - sx, Math.max(36, Math.ceil(((xmax - xmin) / 1000) * iw)));
+        const sh = Math.min(ih - sy, Math.max(18, Math.ceil(((ymax - ymin) / 1000) * ih)));
 
-        const targetMaxW = 240;
+        const targetMaxW = 320;
         const scale = sw > targetMaxW ? targetMaxW / sw : 1;
-        canvas.width = Math.max(40, Math.round(sw * scale));
-        canvas.height = Math.max(20, Math.round(sh * scale));
+        canvas.width = Math.max(36, Math.round(sw * scale));
+        canvas.height = Math.max(18, Math.round(sh * scale));
 
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
 
         try {
-          const cropUrl = canvas.toDataURL('image/jpeg', 0.68);
+          const cropUrl = canvas.toDataURL('image/jpeg', 0.78);
           return { ...item, evidenceCropUrl: cropUrl };
         } catch {
           return item;
@@ -656,8 +798,13 @@ export default function OfflineGrader() {
   const [selectedSubject, setSelectedSubject] = useState<string>('');
   const [customSubject, setCustomSubject] = useState<string>('');
   const [assessmentCategory, setAssessmentCategory] = useState<AssessmentCategory>('ulanganHarian');
+  const [selectedSemester, setSelectedSemester] = useState<GradeSemester>('1');
   const [assessmentDate, setAssessmentDate] = useState<string>(getTodayDateString);
   const [examTitle, setExamTitle] = useState<string>('Penilaian Offline');
+
+  useEffect(() => {
+    resolveActiveSchoolSemester().then((sem) => setSelectedSemester(sem)).catch(() => {});
+  }, []);
 
   // Step 2: Kunci Jawaban Guru (tersimpan & dimuat otomatis per kelas + mapel + jenis penilaian)
   const [savedKeys, setSavedKeys] = useState<SavedAnswerKey[]>([]);
@@ -701,7 +848,12 @@ export default function OfflineGrader() {
 
   // History & Modals
   const [historyRecords, setHistoryRecords] = useState<OfflineHistoryRecord[]>([]);
-  const [zoomImage, setZoomImage] = useState<{ url: string; title: string; rotatedDeg?: number } | null>(null);
+  const [zoomImage, setZoomImage] = useState<{
+    url: string;
+    title: string;
+    rotatedDeg?: number;
+    itemNumber?: number;
+  } | null>(null);
   const [detailModalRecord, setDetailModalRecord] = useState<OfflineHistoryRecord | null>(null);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
@@ -1364,16 +1516,24 @@ export default function OfflineGrader() {
     previousReadings?: Array<{ number: number; detectedAnswer: string }>;
     silentProgress?: boolean;
   }): Promise<any> => {
-    const attempts: Array<{ mode: 'multipart' | 'json'; compact: boolean; retryDelayMs: number }> = [
-      { mode: 'multipart', compact: false, retryDelayMs: 450 },
-      { mode: 'json', compact: false, retryDelayMs: 950 },
-      { mode: 'json', compact: true, retryDelayMs: 0 }
-    ];
+    const inWebView = isMedianOrAndroidWebView();
+    // In Median / Android WebView: ALWAYS try JSON imageBase64 first (multipart content:// blobs often fail or truncate!)
+    const attempts: Array<{ mode: 'multipart' | 'json'; compact: boolean; retryDelayMs: number }> = inWebView
+      ? [
+          { mode: 'json', compact: false, retryDelayMs: 450 },
+          { mode: 'json', compact: true, retryDelayMs: 900 },
+          { mode: 'multipart', compact: true, retryDelayMs: 0 }
+        ]
+      : [
+          { mode: 'multipart', compact: false, retryDelayMs: 450 },
+          { mode: 'json', compact: false, retryDelayMs: 950 },
+          { mode: 'json', compact: true, retryDelayMs: 0 }
+        ];
 
     const { url: endpointUrl, crossOrigin } = resolveApiUrl('/api/grade-offline-photo');
     const { url: healthUrl } = resolveApiUrl('/api/health');
-    // 'include' ensures session/proxy cookies are forwarded on Android Chrome & preview origins
-    const fetchCredentials: RequestCredentials = crossOrigin ? 'omit' : 'include';
+    // 'include' forwards session cookies on same-origin preview; cross-origin uses 'omit' safely
+    const defaultCredentials: RequestCredentials = crossOrigin ? 'omit' : 'include';
 
     let lastErrorMessage = 'Gagal menghubungi layanan koreksi foto. Silakan coba lagi.';
     let lastNeedsReload = false;
@@ -1382,11 +1542,12 @@ export default function OfflineGrader() {
     let sawAuthHtml = 0;
     let sawStaticSpaHtml = 0;
 
-    const timeoutMs = params.batchItems.length > 25 ? 68000 : 54000;
+    const timeoutMs = params.batchItems.length > 25 ? 72000 : 58000;
 
     for (let idx = 0; idx < attempts.length; idx++) {
       const attempt = attempts[idx];
-      const useMultipart = attempt.mode === 'multipart' || (multipartAccepted && !attempt.compact);
+      const useMultipart =
+        !inWebView && (attempt.mode === 'multipart' || (multipartAccepted && !attempt.compact));
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -1398,78 +1559,149 @@ export default function OfflineGrader() {
 
       try {
         const compactVariant = attempt.compact ? await params.getCompactVariant() : null;
-        let res: Response;
-        if (useMultipart) {
-          const formData = new FormData();
-          const targetBlob = compactVariant?.blob || params.uploadBlob;
-          formData.append('file', targetBlob, params.fileName);
-          formData.append('answerKey', JSON.stringify(params.batchItems));
-          formData.append('subject', effectiveSubject);
-          formData.append('assessmentCategory', assessmentCategory);
-          formData.append('assessmentDate', assessmentDate);
-          formData.append('title', examTitle.trim());
-          formData.append('skipQualityCheck', String(params.skipQualityCheck));
-          formData.append('sheetFirstNumber', String(params.sheetFirstNumber));
-          formData.append('sheetLastNumber', String(params.sheetLastNumber));
-          if (params.recheckMode) {
-            formData.append('recheckMode', 'true');
-            if (params.previousReadings && params.previousReadings.length > 0) {
-              formData.append('previousReadings', JSON.stringify(params.previousReadings));
+        let status = 0;
+        let ok = false;
+        let contentType = '';
+        let rawText = '';
+        let redirected = false;
+        let finalUrl = '';
+
+        if (useMultipart || (inWebView && attempt.mode === 'multipart')) {
+          const buildForm = () => {
+            const formData = new FormData();
+            const targetBlob = compactVariant?.blob || params.uploadBlob;
+            formData.append('file', targetBlob, params.fileName);
+            formData.append('answerKey', JSON.stringify(params.batchItems));
+            formData.append('subject', effectiveSubject);
+            formData.append('assessmentCategory', assessmentCategory);
+            formData.append('assessmentDate', assessmentDate);
+            formData.append('title', examTitle.trim());
+            formData.append('skipQualityCheck', String(params.skipQualityCheck));
+            formData.append('sheetFirstNumber', String(params.sheetFirstNumber));
+            formData.append('sheetLastNumber', String(params.sheetLastNumber));
+            if (params.recheckMode) {
+              formData.append('recheckMode', 'true');
+              if (params.previousReadings && params.previousReadings.length > 0) {
+                formData.append('previousReadings', JSON.stringify(params.previousReadings));
+              }
+            }
+            return formData;
+          };
+
+          let res: Response;
+          try {
+            res = await fetch(endpointUrl, {
+              method: 'POST',
+              headers: { Accept: 'application/json' },
+              body: buildForm(),
+              credentials: defaultCredentials,
+              cache: 'no-store',
+              signal: controller.signal
+            });
+          } catch (netErr: any) {
+            // Retry with credentials:'omit' if CORS preflight rejected credentials:'include' in WebView
+            if (defaultCredentials === 'include' && netErr?.name !== 'AbortError') {
+              res = await fetch(endpointUrl, {
+                method: 'POST',
+                headers: { Accept: 'application/json' },
+                body: buildForm(),
+                credentials: 'omit',
+                cache: 'no-store',
+                signal: controller.signal
+              });
+            } else {
+              throw netErr;
             }
           }
 
-          res = await fetch(endpointUrl, {
-            method: 'POST',
-            headers: {
-              Accept: 'application/json'
-            },
-            body: formData,
-            credentials: fetchCredentials,
-            cache: 'no-store',
-            signal: controller.signal
-          });
+          status = res.status;
+          ok = res.ok;
+          contentType = String(res.headers.get('content-type') || '').toLowerCase();
+          rawText = await res.text();
+          redirected = res.redirected;
+          finalUrl = String(res.url || '').toLowerCase();
         } else {
           const dataUrlToSend =
             compactVariant?.dataUrl ||
             params.base64DataUrl ||
             (await blobToDataUrl(params.uploadBlob));
 
-          res = await fetch(endpointUrl, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Accept: 'application/json'
-            },
-            credentials: fetchCredentials,
-            cache: 'no-store',
-            body: JSON.stringify({
-              imageBase64: dataUrlToSend,
-              mimeType: params.mimeType,
-              answerKey: params.batchItems,
-              subject: effectiveSubject,
-              assessmentCategory,
-              assessmentDate,
-              title: examTitle.trim(),
-              skipQualityCheck: params.skipQualityCheck,
-              sheetFirstNumber: params.sheetFirstNumber,
-              sheetLastNumber: params.sheetLastNumber,
-              ...(params.recheckMode
-                ? {
-                    recheckMode: true,
-                    previousReadings: params.previousReadings || []
-                  }
-                : {})
-            }),
-            signal: controller.signal
+          const jsonPayload = JSON.stringify({
+            imageBase64: dataUrlToSend,
+            mimeType: params.mimeType,
+            answerKey: params.batchItems,
+            subject: effectiveSubject,
+            assessmentCategory,
+            assessmentDate,
+            title: examTitle.trim(),
+            skipQualityCheck: params.skipQualityCheck,
+            sheetFirstNumber: params.sheetFirstNumber,
+            sheetLastNumber: params.sheetLastNumber,
+            ...(params.recheckMode
+              ? {
+                  recheckMode: true,
+                  previousReadings: params.previousReadings || []
+                }
+              : {})
           });
+
+          try {
+            let res: Response;
+            try {
+              res = await fetch(endpointUrl, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Accept: 'application/json'
+                },
+                credentials: defaultCredentials,
+                cache: 'no-store',
+                body: jsonPayload,
+                signal: controller.signal
+              });
+            } catch (fetchErr: any) {
+              if (fetchErr?.name === 'AbortError') throw fetchErr;
+              // Retry once with credentials:'omit' for strict WebView CORS bridges
+              res = await fetch(endpointUrl, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Accept: 'application/json'
+                },
+                credentials: 'omit',
+                cache: 'no-store',
+                body: jsonPayload,
+                signal: controller.signal
+              });
+            }
+            status = res.status;
+            ok = res.ok;
+            contentType = String(res.headers.get('content-type') || '').toLowerCase();
+            rawText = await res.text();
+            redirected = res.redirected;
+            finalUrl = String(res.url || '').toLowerCase();
+          } catch (bothFetchErr: any) {
+            if (bothFetchErr?.name === 'AbortError') throw bothFetchErr;
+            // Final WebView resilience: XMLHttpRequest works on older Android WebView builds where fetch() fails
+            const xhrRes = await postJsonViaXhr(
+              endpointUrl,
+              jsonPayload,
+              !crossOrigin && !inWebView,
+              timeoutMs
+            );
+            status = xhrRes.status;
+            ok = xhrRes.ok;
+            contentType = xhrRes.contentType;
+            rawText = xhrRes.text;
+            redirected = xhrRes.redirected;
+            finalUrl = String(xhrRes.url || '').toLowerCase();
+          }
         }
 
-        const contentType = String(res.headers.get('content-type') || '').toLowerCase();
-        const rawText = await res.text();
+        const res = { status, ok, redirected, url: finalUrl };
         // Strip UTF-8 BOM if present before JSON detection
         const trimmed = rawText.replace(/^\uFEFF/, '').trim();
         const lowerTrimmed = trimmed.toLowerCase();
-        const finalUrl = String(res.url || '').toLowerCase();
         const isHtmlPayload =
           contentType.includes('text/html') ||
           lowerTrimmed.startsWith('<!doctype html') ||
@@ -2636,6 +2868,7 @@ export default function OfflineGrader() {
       setCustomSubject(rec.subject);
     }
     setAssessmentCategory(rec.assessmentCategory || 'ulanganHarian');
+    if (rec.semester) setSelectedSemester(normalizeGradeSemester(rec.semester));
     setAssessmentDate(rec.assessmentDate || getTodayDateString());
     setExamTitle(rec.title || 'Penilaian Offline');
 
@@ -2730,7 +2963,8 @@ export default function OfflineGrader() {
     try {
       const nowIso = new Date().toISOString();
       const cleanTitle = examTitle.trim() || 'Penilaian Offline';
-      const slotKey = buildAssessmentSlotKey(effectiveSubject, assessmentCategory, cleanTitle, assessmentDate);
+      const baseSlotKey = buildAssessmentSlotKey(effectiveSubject, assessmentCategory, cleanTitle, assessmentDate);
+      const slotKey = selectedSemester === '2' ? `s2__${baseSlotKey}` : baseSlotKey;
       const editorName = userData?.name || 'Guru';
 
       // 1. Resolve student record (roster match or auto-register manual student in existing `students` collection)
@@ -2905,6 +3139,7 @@ export default function OfflineGrader() {
           classId: selectedClass,
           subject: effectiveSubject,
           assessmentCategory,
+          semester: selectedSemester,
           assessmentDate,
           studentId: targetStudentId,
           studentName: targetStudentName,
@@ -2937,12 +3172,12 @@ export default function OfflineGrader() {
         { merge: true }
       );
 
-      // 6. Sync strictly to existing `grades/{studentId}.gradesBySubject[effectiveSubject]` WITHOUT duplicates!
+      // 6. Sync strictly to `grades/{studentId}` on the selected Semester (1 or 2) WITHOUT duplicates!
       const gradeRef = doc(db, 'grades', targetStudentId);
       const gradeSnap = await getDoc(gradeRef);
       const existingData = gradeSnap.exists() ? gradeSnap.data() : {};
-      const gradesBySubject = existingData.gradesBySubject || {};
-      const currentSubj = gradesBySubject[effectiveSubject];
+      const semesterGrades = { ...extractSemesterGrades(existingData, selectedSemester) };
+      const currentSubj = semesterGrades[effectiveSubject];
       const existingMeta: OfflineAssessmentMetaEntry[] = Array.isArray(existingData.offlineAssessmentsMeta)
         ? existingData.offlineAssessmentsMeta
         : [];
@@ -2962,18 +3197,26 @@ export default function OfflineGrader() {
         }
       );
 
+      const nextSemesterMap = {
+        ...semesterGrades,
+        [effectiveSubject]: updatedSubj
+      };
+      const semWriteFields = buildSemesterGradeWriteFields(
+        existingData,
+        selectedSemester,
+        nextSemesterMap
+      );
+
       await setDoc(
         gradeRef,
         {
           studentId: targetStudentId,
           studentName: targetStudentName,
           classId: selectedClass,
-          gradesBySubject: {
-            ...gradesBySubject,
-            [effectiveSubject]: updatedSubj
-          },
+          ...semWriteFields,
           offlineAssessmentsMeta: updatedMeta,
           academicYearId: existingData.academicYearId || 'active',
+          lastUpdatedSemester: selectedSemester,
           lastUpdatedFromOfflineGrader: serverTimestamp()
         },
         { merge: true }
@@ -3004,8 +3247,8 @@ export default function OfflineGrader() {
 
       showToast(
         isUpdatingExisting || wasUpdated
-          ? `Nilai ${targetStudentName} berhasil diperbarui menjadi ${formatGraderScoreId(finalScore)} pada ${CATEGORY_LABELS[assessmentCategory]} ${effectiveSubject} (tanpa duplikasi).`
-          : `Nilai ${targetStudentName} (${formatGraderScoreId(finalScore)}) berhasil disimpan ke ${CATEGORY_LABELS[assessmentCategory]} ${effectiveSubject}. Klik "Siswa Berikutnya" untuk lanjut.`,
+          ? `Nilai ${targetStudentName} berhasil diperbarui menjadi ${formatGraderScoreId(finalScore)} pada ${CATEGORY_LABELS[assessmentCategory]} ${effectiveSubject} (Semester ${selectedSemester}, otomatis masuk Input Nilai & Rapor).`
+          : `Nilai ${targetStudentName} (${formatGraderScoreId(finalScore)}) berhasil disimpan ke ${CATEGORY_LABELS[assessmentCategory]} ${effectiveSubject} (Semester ${selectedSemester}, otomatis masuk Input Nilai & Rapor).`,
         'success'
       );
     } catch (err: any) {
@@ -3453,42 +3696,79 @@ export default function OfflineGrader() {
                 </div>
               </div>
 
-              {/* Jenis Penilaian */}
-              <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                  Jenis Penilaian (Target Kolom Nilai) <span className="text-rose-500">*</span>
-                </label>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  {CATEGORY_OPTIONS.map((opt) => {
-                    const active = assessmentCategory === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => setAssessmentCategory(opt.value)}
-                        className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
-                          active
-                            ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
-                            : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
-                        }`}
-                      >
-                        <div className="text-xs font-extrabold">{opt.shortLabel}</div>
-                        <div
-                          className={`text-[10px] mt-0.5 leading-tight ${
-                            active ? 'text-indigo-100' : 'text-slate-500 dark:text-slate-400'
+              {/* Jenis Penilaian & Semester */}
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+                <div className="lg:col-span-2">
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Jenis Penilaian (Target Kolom Input Nilai) <span className="text-rose-500">*</span>
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {CATEGORY_OPTIONS.map((opt) => {
+                      const active = assessmentCategory === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setAssessmentCategory(opt.value)}
+                          className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                            active
+                              ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                              : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
                           }`}
                         >
-                          {opt.value === 'ulanganHarian'
-                            ? 'Ulangan Harian'
-                            : opt.value === 'pts'
-                              ? 'Tengah Sem.'
-                              : opt.value === 'pas'
-                                ? 'Akhir Sem.'
-                                : 'Tugas Harian'}
-                        </div>
-                      </button>
-                    );
-                  })}
+                          <div className="text-xs font-extrabold">{opt.shortLabel}</div>
+                          <div
+                            className={`text-[10px] mt-0.5 leading-tight ${
+                              active ? 'text-indigo-100' : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {opt.value === 'ulanganHarian'
+                              ? 'Ulangan Harian'
+                              : opt.value === 'pts'
+                                ? 'Tengah Sem.'
+                                : opt.value === 'pas'
+                                  ? 'Akhir Sem.'
+                                  : 'Tugas Harian'}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Semester Rapor <span className="text-rose-500">*</span>
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {([
+                      { id: '1' as GradeSemester, label: 'Sem 1', sub: 'Ganjil' },
+                      { id: '2' as GradeSemester, label: 'Sem 2', sub: 'Genap' }
+                    ]).map((semOpt) => {
+                      const active = selectedSemester === semOpt.id;
+                      return (
+                        <button
+                          key={semOpt.id}
+                          type="button"
+                          onClick={() => setSelectedSemester(semOpt.id)}
+                          className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                            active
+                              ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
+                              : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-emerald-400'
+                          }`}
+                        >
+                          <div className="text-xs font-extrabold">{semOpt.label}</div>
+                          <div
+                            className={`text-[10px] mt-0.5 leading-tight ${
+                              active ? 'text-emerald-100' : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {semOpt.sub}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
             </div>
@@ -4515,16 +4795,17 @@ export default function OfflineGrader() {
                                     onClick={() =>
                                       setZoomImage({
                                         url: item.evidenceCropUrl!,
-                                        title: `Bukti Foto Asli — Soal No. ${item.number} (${resolvedStudentName})`
+                                        title: `Bukti Foto Asli — Soal No. ${item.number} (${resolvedStudentName})`,
+                                        itemNumber: item.number
                                       })
                                     }
-                                    className="group relative block rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 w-36 h-12 cursor-zoom-in"
-                                    title="Klik untuk memperbesar potongan foto asli"
+                                    className="group relative block rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 w-40 h-12 cursor-zoom-in"
+                                    title="Klik untuk memperbesar atau geser posisi potongan foto"
                                   >
                                     <img
                                       src={item.evidenceCropUrl}
                                       alt={`Bukti No. ${item.number}`}
-                                      className="w-full h-full object-cover"
+                                      className="w-full h-full object-contain"
                                     />
                                     <span className="absolute bottom-0.5 right-0.5 px-1.5 py-0.5 rounded bg-slate-900/75 text-white text-[9px] font-bold opacity-85 group-hover:opacity-100">
                                       Zoom
@@ -5127,26 +5408,117 @@ export default function OfflineGrader() {
         </div>
       )}
 
-      {/* Modal Zoom Gambar (Foto Penuh / Potongan Bukti) */}
+      {/* Modal Zoom Gambar (Foto Penuh / Potongan Bukti + Geser Baris Presisi) */}
       {zoomImage && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-xs flex flex-col items-center justify-center p-4 gap-3"
           onClick={() => setZoomImage(null)}
         >
-          <div className="flex items-center justify-between w-full max-w-4xl text-white">
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 w-full max-w-4xl text-white"
+            onClick={(e) => e.stopPropagation()}
+          >
             <span className="text-sm font-bold">{zoomImage.title}</span>
-            <button
-              type="button"
-              onClick={() => setZoomImage(null)}
-              className="p-2 rounded-full bg-white/15 text-white hover:bg-white/25 cursor-pointer"
-            >
-              <X className="w-5 h-5" />
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {typeof zoomImage.itemNumber === 'number' && orientedPhotoDataUrl && gradingResult && (
+                <>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const target = gradingResult.items.find((it) => it.number === zoomImage.itemNumber);
+                      if (!target?.bbox) return;
+                      const step = Math.max(4, Math.round((target.bbox.ymax - target.bbox.ymin) * 0.45));
+                      const nextBbox = {
+                        ...target.bbox,
+                        ymin: Math.max(0, target.bbox.ymin - step),
+                        ymax: Math.max(8, target.bbox.ymax - step)
+                      };
+                      const [recropped] = await cropEvidenceThumbnails(orientedPhotoDataUrl, [
+                        { ...target, bbox: nextBbox }
+                      ]);
+                      setGradingResult((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              items: prev.items.map((it) =>
+                                it.number === target.number
+                                  ? { ...it, bbox: nextBbox, evidenceCropUrl: recropped?.evidenceCropUrl || it.evidenceCropUrl }
+                                  : it
+                              )
+                            }
+                          : prev
+                      );
+                      if (recropped?.evidenceCropUrl) {
+                        setZoomImage((prev) => (prev ? { ...prev, url: recropped.evidenceCropUrl! } : prev));
+                      }
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                    title="Geser potongan foto ke baris atas"
+                  >
+                    <ChevronUp className="w-3.5 h-3.5" /> Geser Atas
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const target = gradingResult.items.find((it) => it.number === zoomImage.itemNumber);
+                      if (!target?.bbox) return;
+                      const step = Math.max(4, Math.round((target.bbox.ymax - target.bbox.ymin) * 0.45));
+                      const nextBbox = {
+                        ...target.bbox,
+                        ymin: Math.min(992, target.bbox.ymin + step),
+                        ymax: Math.min(1000, target.bbox.ymax + step)
+                      };
+                      const [recropped] = await cropEvidenceThumbnails(orientedPhotoDataUrl, [
+                        { ...target, bbox: nextBbox }
+                      ]);
+                      setGradingResult((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              items: prev.items.map((it) =>
+                                it.number === target.number
+                                  ? { ...it, bbox: nextBbox, evidenceCropUrl: recropped?.evidenceCropUrl || it.evidenceCropUrl }
+                                  : it
+                              )
+                            }
+                          : prev
+                      );
+                      if (recropped?.evidenceCropUrl) {
+                        setZoomImage((prev) => (prev ? { ...prev, url: recropped.evidenceCropUrl! } : prev));
+                      }
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                    title="Geser potongan foto ke baris bawah"
+                  >
+                    <ChevronDown className="w-3.5 h-3.5" /> Geser Bawah
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setZoomImage({
+                        url: orientedPhotoDataUrl,
+                        title: `Foto Lembar Jawaban Penuh — ${resolvedStudentName}`
+                      })
+                    }
+                    className="px-2.5 py-1.5 rounded-lg bg-indigo-500/80 hover:bg-indigo-500 text-xs font-bold cursor-pointer"
+                  >
+                    Foto Penuh
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => setZoomImage(null)}
+                className="p-2 rounded-full bg-white/15 text-white hover:bg-white/25 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
           </div>
           <img
             src={zoomImage.url}
             alt={zoomImage.title}
-            className="max-w-full max-h-[84vh] object-contain rounded-xl shadow-2xl bg-white"
+            className="max-w-full max-h-[82vh] object-contain rounded-xl shadow-2xl bg-white"
             style={zoomImage.rotatedDeg ? { transform: `rotate(${zoomImage.rotatedDeg}deg)` } : undefined}
             onClick={(e) => e.stopPropagation()}
           />

@@ -96,7 +96,7 @@ export const DashboardLayout = () => {
     { to: '/admin/users', icon: Users, label: 'Kelola Pengguna' },
     { to: '/admin/students', icon: GraduationCap, label: 'Data Siswa' },
     { to: '/admin/attendance', icon: ClipboardList, label: 'Absensi Siswa' },
-    { to: '/admin/grades', icon: BookOpen, label: 'Penilaian & Rapor' },
+    { to: '/admin/grades', icon: BookOpen, label: 'Input Nilai (Sem 1 & 2)' },
     { to: '/admin/koreksi-foto', icon: Camera, label: 'Koreksi Foto Soal' },
     { to: '/admin/assignments', icon: FileCheck, label: 'Tugas Online' },
     { to: '/admin/schedules', icon: CalendarDays, label: 'Jadwal Kelas' },
@@ -112,7 +112,7 @@ export const DashboardLayout = () => {
     { to: '/guru/dashboard', icon: LayoutDashboard, label: 'Dashboard' },
     { to: '/guru/students', icon: GraduationCap, label: 'Siswa Kelas' },
     { to: '/guru/attendance', icon: ClipboardList, label: 'Absensi' },
-    { to: '/guru/grades', icon: BookOpen, label: 'Penilaian & Rapor' },
+    { to: '/guru/grades', icon: BookOpen, label: 'Input Nilai (Sem 1 & 2)' },
     { to: '/guru/koreksi-foto', icon: Camera, label: 'Koreksi Foto Soal' },
     { to: '/guru/assignments', icon: FileCheck, label: 'Tugas Online' },
     { to: '/guru/schedules', icon: CalendarDays, label: 'Jadwal Kelas' },
@@ -137,10 +137,9 @@ export const DashboardLayout = () => {
   const raporSubLinks = [
     { to: `${raporPrefix}/rapor/dashboard`, icon: LayoutDashboard, label: 'Dashboard Rapor' },
     { to: `${raporPrefix}/rapor/data`, icon: FolderOpen, label: 'Data Rapor Siswa' },
-    { to: `${raporPrefix}/rapor/nilai`, icon: PenSquare, label: 'Input Nilai Mapel' },
+    { to: `${raporPrefix}/rapor/nilai`, icon: PenSquare, label: 'Nilai Mapel (Otomatis)' },
     { to: `${raporPrefix}/rapor/kehadiran`, icon: CalendarCheck, label: 'Kehadiran Siswa' },
     { to: `${raporPrefix}/rapor/akhlak`, icon: HeartHandshake, label: 'Akhlak & Karakter' },
-    { to: `${raporPrefix}/rapor/hafalan`, icon: BookMarked, label: 'Hafalan Al-Qur\'an' },
     { to: `${raporPrefix}/rapor/catatan`, icon: MessageSquareText, label: 'Catatan Wali Kelas' },
     { to: `${raporPrefix}/rapor/kenaikan`, icon: Award, label: 'Kenaikan Kelas' },
     { to: `${raporPrefix}/rapor/cetak`, icon: Printer, label: 'Pratinjau & Cetak' },
@@ -225,7 +224,7 @@ export const DashboardLayout = () => {
                     <div className="mt-1 ml-3 pl-3 border-l border-indigo-700/70 dark:border-slate-800 space-y-0.5">
                       {raporSubLinks.map((sub, idx) => (
                         <React.Fragment key={sub.to}>
-                          {idx === 10 && (
+                          {idx === 9 && (
                             <div className="pt-2 pb-1 px-2 text-[10px] font-bold uppercase tracking-wider text-indigo-300/80 dark:text-slate-500">
                               Pengaturan Rapor
                             </div>
@@ -424,7 +423,7 @@ export const DashboardLayout = () => {
                         <div className="mt-1 ml-3 pl-3 border-l border-indigo-700/70 dark:border-slate-800 space-y-1">
                           {raporSubLinks.map((sub, idx) => (
                             <React.Fragment key={sub.to}>
-                              {idx === 10 && (
+                              {idx === 9 && (
                                 <div className="pt-2 pb-1 px-2 text-[10px] font-bold uppercase tracking-wider text-indigo-300/80 dark:text-slate-500">
                                   Pengaturan Rapor
                                 </div>

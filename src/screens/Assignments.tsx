@@ -658,7 +658,7 @@ export default function AssignmentsScreen({ forcedClassId, forcedStudentId }: { 
 
       await setDoc(doc(db, 'pengumpulan_tugas', subId), payload, { merge: true });
 
-      // Sinkronisasi otomatis ke dokumen nilai rapot siswa (grades/{studentId}.gradesBySubject)
+      // Sinkronisasi otomatis ke Input Nilai & Rapor siswa (anti-duplikat per semester & tugas)
       try {
         await syncAssignmentGradeToRapot({
           studentId: activeSubmissionStudent.student.id,
@@ -668,7 +668,9 @@ export default function AssignmentsScreen({ forcedClassId, forcedStudentId }: { 
           score: Number(gradeInput),
           maxScore: selectedAssignmentForGrading.maxScore || 100,
           assignmentId: selectedAssignmentForGrading.id,
-          assignmentTitle: selectedAssignmentForGrading.title
+          assignmentTitle: selectedAssignmentForGrading.title,
+          semester: (selectedAssignmentForGrading as any)?.semester || undefined,
+          category: (selectedAssignmentForGrading as any)?.assessmentCategory || 'tugas',
         });
       } catch (syncErr) {
         console.warn('Gagal sync nilai tugas ke rapot:', syncErr);

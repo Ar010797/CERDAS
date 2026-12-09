@@ -102,7 +102,7 @@ export default function App() {
                 <Route path="rapor/nilai" element={<RaporModule section="nilai" />} />
                 <Route path="rapor/kehadiran" element={<RaporModule section="kehadiran" />} />
                 <Route path="rapor/akhlak" element={<RaporModule section="akhlak" />} />
-                <Route path="rapor/hafalan" element={<RaporModule section="hafalan" />} />
+                <Route path="rapor/hafalan" element={<Navigate to="../rapor/akhlak" replace />} />
                 <Route path="rapor/catatan" element={<RaporModule section="catatan" />} />
                 <Route path="rapor/kenaikan" element={<RaporModule section="kenaikan" />} />
                 <Route path="rapor/cetak" element={<RaporModule section="cetak" />} />
@@ -136,7 +136,7 @@ export default function App() {
                 <Route path="rapor/nilai" element={<RaporModule section="nilai" />} />
                 <Route path="rapor/kehadiran" element={<RaporModule section="kehadiran" />} />
                 <Route path="rapor/akhlak" element={<RaporModule section="akhlak" />} />
-                <Route path="rapor/hafalan" element={<RaporModule section="hafalan" />} />
+                <Route path="rapor/hafalan" element={<Navigate to="../rapor/akhlak" replace />} />
                 <Route path="rapor/catatan" element={<RaporModule section="catatan" />} />
                 <Route path="rapor/kenaikan" element={<RaporModule section="kenaikan" />} />
                 <Route path="rapor/cetak" element={<RaporModule section="cetak" />} />

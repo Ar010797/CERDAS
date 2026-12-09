@@ -700,24 +700,23 @@ export async function buildRaporPdf(params: GenerateRaporPdfParams): Promise<jsP
     y = ((pdf as any).lastAutoTable?.finalY || y + 36) + secGapAfterTable;
 
     // ========================================================
-    // 5. C. ASPEK KEHADIRAN, AKHLAK & PENGUASAAN HAFALAN
+    // 5. C. ASPEK KEHADIRAN & AKHLAK
     // ========================================================
-    const maxAspectRows = Math.max(3, akhlakAspects.length, hafalanAspects.length);
-    const aspectRowH = Math.max(2.4, (isF4 ? 4.1 : 3.65) * sScale);
-    const aspectHeadH = Math.max(3.9, 5.7 * sScale);
-    const aspectBodyH = maxAspectRows * aspectRowH + Math.max(1.8, 3.2 * sScale);
+    const maxAspectRows = Math.max(3, akhlakAspects.length);
+    const aspectRowH = Math.max(2.6, (isF4 ? 4.3 : 3.85) * sScale);
+    const aspectHeadH = Math.max(4.0, 5.8 * sScale);
+    const aspectBodyH = maxAspectRows * aspectRowH + Math.max(2.0, 3.4 * sScale);
     const aspectTotalH = aspectHeadH + aspectBodyH;
 
     drawStarIcon(pdf, marginX + 3.5, y - 1.0 * iconScale, 1.5 * iconScale);
     pdf.setFont('times', 'bold');
     pdf.setFontSize(secTitleFontSize);
     pdf.setTextColor(0, 0, 0);
-    pdf.text('C. Aspek Kehadiran, Akhlak & Penguasaan Hafalan', marginX + 7.2 * iconScale + 0.5, y);
+    pdf.text('C. Aspek Kehadiran & Akhlak', marginX + 7.2 * iconScale + 0.5, y);
     y += secGapAfterTitle;
 
-    const cW1 = contentW * 0.34;
-    const cW2 = contentW * 0.32;
-    const cW3 = contentW - cW1 - cW2;
+    const cW1 = contentW * 0.48;
+    const cW2 = contentW - cW1;
 
     pdf.setFillColor(246, 246, 246);
     pdf.rect(marginX, y, contentW, aspectHeadH, 'F');
@@ -728,17 +727,15 @@ export async function buildRaporPdf(params: GenerateRaporPdfParams): Promise<jsP
     pdf.setLineWidth(0.22);
     pdf.line(marginX, y + aspectHeadH, marginX + contentW, y + aspectHeadH);
     pdf.line(marginX + cW1, y, marginX + cW1, y + aspectTotalH);
-    pdf.line(marginX + cW1 + cW2, y, marginX + cW1 + cW2, y + aspectTotalH);
 
     pdf.setFont('times', 'bold');
-    pdf.setFontSize(Math.max(6.2, (isF4 ? 8.9 : 8.5) * fScale));
+    pdf.setFontSize(Math.max(6.2, (isF4 ? 9.0 : 8.6) * fScale));
     const headTextY = y + aspectHeadH * 0.7;
     pdf.text('Kehadiran', marginX + cW1 / 2, headTextY, { align: 'center' });
     pdf.text('Akhlak', marginX + cW1 + cW2 / 2, headTextY, { align: 'center' });
-    pdf.text('Penguasaan Hafalan', marginX + cW1 + cW2 + cW3 / 2, headTextY, { align: 'center' });
 
-    pdf.setFontSize(Math.max(5.9, (isF4 ? 8.6 : 8.2) * fScale));
-    const bodyTop = y + aspectHeadH + Math.max(2.6, 4.0 * sScale);
+    pdf.setFontSize(Math.max(5.9, (isF4 ? 8.7 : 8.3) * fScale));
+    const bodyTop = y + aspectHeadH + Math.max(2.7, 4.1 * sScale);
 
     const attList: Array<[string, number | '' | undefined]> = [
       ['Sakit', record.kehadiran?.sakit],
@@ -748,27 +745,19 @@ export async function buildRaporPdf(params: GenerateRaporPdfParams): Promise<jsP
     attList.forEach(([lbl, val], i) => {
       const ryPos = bodyTop + i * (aspectRowH + 0.25 * sScale);
       pdf.setFont('times', 'normal');
-      pdf.text(lbl, marginX + 11, ryPos);
-      pdf.text(':', marginX + 35, ryPos);
-      pdf.text(val === '' || val === undefined || val === null ? '-' : String(val), marginX + 40, ryPos);
+      pdf.text(lbl, marginX + 16, ryPos);
+      pdf.text(':', marginX + 46, ryPos);
+      pdf.setFont('times', 'bold');
+      pdf.text(val === '' || val === undefined || val === null ? '-' : `${val} hari`, marginX + 51, ryPos);
     });
 
     akhlakAspects.forEach((asp, i) => {
       const ryPos = bodyTop + i * aspectRowH;
       pdf.setFont('times', 'normal');
-      pdf.text(asp, marginX + cW1 + 6.5, ryPos);
-      pdf.text(':', marginX + cW1 + 39.5, ryPos);
+      pdf.text(asp, marginX + cW1 + 14, ryPos);
+      pdf.text(':', marginX + cW1 + 56, ryPos);
       pdf.setFont('times', 'bold');
-      pdf.text(record.akhlak?.[asp] || '-', marginX + cW1 + 43.5, ryPos);
-    });
-
-    hafalanAspects.forEach((asp, i) => {
-      const ryPos = bodyTop + i * aspectRowH;
-      pdf.setFont('times', 'normal');
-      pdf.text(asp, marginX + cW1 + cW2 + 6.5, ryPos);
-      pdf.text(':', marginX + cW1 + cW2 + 40.5, ryPos);
-      pdf.setFont('times', 'bold');
-      pdf.text(record.hafalan?.[asp] || '-', marginX + cW1 + cW2 + 44.5, ryPos);
+      pdf.text(record.akhlak?.[asp] || '-', marginX + cW1 + 61, ryPos);
     });
 
     y += aspectTotalH + Math.max(2.0, (isF4 ? 3.8 : 2.8) * sScale);
@@ -814,18 +803,24 @@ export async function buildRaporPdf(params: GenerateRaporPdfParams): Promise<jsP
       slotCenterX: number,
       lineY: number,
       maxW: number,
-      maxH: number
+      maxH: number,
+      slotScale = 1
     ) => {
       if (!sig?.imageUrl) return;
       try {
-        let w = Math.min(maxW, (sig.widthMm || 26) * Math.max(0.65, d));
-        let h = w / Math.max(0.3, aspect);
-        if (h > maxH) {
-          h = maxH;
-          w = h * Math.max(0.3, aspect);
+        const effScale = Math.max(0.72, d) * slotScale;
+        const safeAspect = Math.max(0.3, aspect);
+        let w = Math.min(maxW, Math.max(12, (sig.widthMm || 34) * effScale));
+        let h = w / safeAspect;
+        const capH = sig.heightMm && sig.heightMm > 0
+          ? Math.min(maxH, Math.max(8, sig.heightMm * effScale))
+          : maxH;
+        if (h > capH) {
+          h = capH;
+          w = h * safeAspect;
         }
-        const x = slotCenterX - w / 2 + (sig.offsetX || 0) * Math.max(0.6, d);
-        const yImg = lineY - h - 0.5 + (sig.offsetY || 0) * Math.max(0.6, d);
+        const x = slotCenterX - w / 2 + (sig.offsetX || 0) * effScale;
+        const yImg = lineY - h - 0.3 + (sig.offsetY || 0) * effScale;
         pdf.addImage(sig.imageUrl, detectImageFormat(sig.imageUrl), x, yImg, w, h, undefined, 'FAST');
       } catch (err) {
         console.warn('Signature addImage notice:', err);
@@ -925,9 +920,8 @@ export async function buildRaporPdf(params: GenerateRaporPdfParams): Promise<jsP
       pdf.text('Wali Kelas', signX + colW * 1.5, labelY, { align: 'center' });
       pdf.text(principalRoleTitle, signX + colW * 2.5, labelY, { align: 'center' });
 
-      const sigMaxH = Math.max(7.5, lineY - labelY - 1.4);
-      drawSignaturePng(resolvedWaliSig, waliSigAspect, signX + colW * 1.5, lineY, colW - 2.5, sigMaxH);
-      drawSignaturePng(resolvedPrincipalSig, principalSigAspect, signX + colW * 2.5, lineY, colW - 2.5, sigMaxH);
+      drawSignaturePng(resolvedWaliSig, waliSigAspect, signX + colW * 1.5, lineY, 54, 34, 0.82);
+      drawSignaturePng(resolvedPrincipalSig, principalSigAspect, signX + colW * 2.5, lineY, 54, 34, 0.82);
 
       drawDottedLine(signX + 1.8, signX + colW - 1.8, lineY);
       drawDottedLine(signX + colW + 1.8, signX + colW * 2 - 1.8, lineY);
@@ -978,9 +972,8 @@ export async function buildRaporPdf(params: GenerateRaporPdfParams): Promise<jsP
       pdf.text(principalRoleTitle, marginX + colW * 1.5, roleY, { align: 'center' });
       pdf.text('Wali Kelas', marginX + colW * 2.5, roleY, { align: 'center' });
 
-      const sigMaxH = Math.max(8.0, sigLineY - roleY - 1.5);
-      drawSignaturePng(resolvedPrincipalSig, principalSigAspect, marginX + colW * 1.5, sigLineY, 42, sigMaxH);
-      drawSignaturePng(resolvedWaliSig, waliSigAspect, marginX + colW * 2.5, sigLineY, 42, sigMaxH);
+      drawSignaturePng(resolvedPrincipalSig, principalSigAspect, marginX + colW * 1.5, sigLineY, 72, 42, 1);
+      drawSignaturePng(resolvedWaliSig, waliSigAspect, marginX + colW * 2.5, sigLineY, 72, 42, 1);
 
       pdf.setLineDashPattern([0.6, 1.0], 0);
       pdf.line(marginX + 9, sigLineY, marginX + colW - 9, sigLineY);
