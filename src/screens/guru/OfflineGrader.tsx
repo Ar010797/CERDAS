@@ -39,6 +39,7 @@ import {
   extractReadableErrorMessage,
   formatHostingErrorPayload
 } from '../../lib/offlineGraderUtils';
+import { runLocalGridPhotoGrading } from '../../lib/localGridGrader';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
@@ -852,6 +853,7 @@ export default function OfflineGrader() {
   const [editingOriginalPhotoUrl, setEditingOriginalPhotoUrl] = useState<string>('');
   const [teacherApprovedFinal, setTeacherApprovedFinal] = useState<boolean>(false);
   const [savingGrade, setSavingGrade] = useState<boolean>(false);
+  const [localScanBanner, setLocalScanBanner] = useState<string>('');
 
   // History & Modals
   const [historyRecords, setHistoryRecords] = useState<OfflineHistoryRecord[]>([]);
@@ -1406,6 +1408,7 @@ export default function OfflineGrader() {
     setQuickMcqCount(String(saved.items?.length || 10));
     setKeyAutoSaveState('saved');
     setGradingResult(null);
+    setLocalScanBanner('');
     setPhotoRejection(null);
     showToast(`Kunci jawaban "${saved.title}" (${nextSubj}) dimuat.`, 'success');
   };
@@ -1456,6 +1459,7 @@ export default function OfflineGrader() {
     lastSavedSnapshotRef.current = null;
     setPhotoRejection(null);
     setGradingError(null);
+    setLocalScanBanner('');
     setTeacherApprovedFinal(false);
     setGradeJustSavedForStudent('');
     e.target.value = '';
@@ -1899,10 +1903,15 @@ export default function OfflineGrader() {
             res.status === 405;
           if (isSpaShell) {
             sawStaticSpaHtml++;
+            lastErrorCode = 'NOT_FOUND';
             lastErrorMessage = `Layanan API koreksi belum aktif di alamat hosting ini (HTTP ${res.status}). Pastikan aplikasi dibuka melalui alamat server yang benar.`;
             lastNeedsReload = false;
             if (sawStaticSpaHtml >= 2) {
-              throw Object.assign(new Error(lastErrorMessage), { fatal: true, handled: true });
+              throw Object.assign(new Error(lastErrorMessage), {
+                fatal: true,
+                code: 'NOT_FOUND',
+                handled: true
+              });
             }
           } else if (isHtmlPayload && res.status === 200) {
             // Probe /api/health to distinguish a healthy session (proxy intercepted a transient 502/503/504)
@@ -2242,6 +2251,7 @@ export default function OfflineGrader() {
     setIsGrading(true);
     setGradingProgress('Memeriksa kualitas & menyiapkan foto...');
     setGradingError(null);
+    setLocalScanBanner('');
     setGradingResult(null);
     setIsRechecking(false);
     setRecheckStatusText('');
@@ -2360,6 +2370,7 @@ export default function OfflineGrader() {
       let mergedQualityFeedback = 'Foto jelas, pencahayaan cukup, dan layak dikoreksi.';
       let detectedLayoutColumns = 1;
       const mergedNotes: string[] = [];
+      let usedLocalFallback = false;
 
       // Batch 1: verify overall photo quality + grade main pass (up to 40 PG in 1 request!)
       const firstBatch = batches[0];
@@ -2371,75 +2382,116 @@ export default function OfflineGrader() {
           : `Koreksi no. ${firstBatchStart}–${firstBatchEnd} (1/${batches.length})`;
       setGradingProgress(`${firstBatchLabel}...`);
 
-      const firstData = await requestGradeBatch({
-        uploadBlob,
-        getCompactVariant,
-        fileName: selectedFile.name || 'lembar_jawaban.jpg',
-        mimeType: uploadMimeType,
-        base64DataUrl: aiDataUrl,
-        batchItems: firstBatch,
-        skipQualityCheck: false,
-        sheetFirstNumber,
-        sheetLastNumber,
-        batchLabel: firstBatchLabel
-      });
-
-      if (runId !== activeRunIdRef.current) return;
-
-      if (firstData.photoRejected) {
-        setPhotoRejection({
-          qualityStatus: firstData.qualityStatus || 'blurry',
-          qualityIssues: Array.isArray(firstData.qualityIssues) ? firstData.qualityIssues : [],
-          qualityFeedback: firstData.qualityFeedback || 'Foto kurang jelas. Silakan foto ulang.'
+      try {
+        const firstData = await requestGradeBatch({
+          uploadBlob,
+          getCompactVariant,
+          fileName: selectedFile.name || 'lembar_jawaban.jpg',
+          mimeType: uploadMimeType,
+          base64DataUrl: aiDataUrl,
+          batchItems: firstBatch,
+          skipQualityCheck: false,
+          sheetFirstNumber,
+          sheetLastNumber,
+          batchLabel: firstBatchLabel
         });
-        showToast('Foto ditolak karena kurang layak dibaca. Silakan ambil foto ulang.', 'error');
-        return;
-      }
 
-      const firstRes = firstData.result as GradingResult;
-      if (!firstRes || !Array.isArray(firstRes.items)) {
-        throw new Error(`Hasil koreksi untuk no. ${firstBatchStart}–${firstBatchEnd} tidak lengkap. Silakan coba lagi.`);
-      }
-      mergedQualityStatus = firstRes.qualityStatus || 'good';
-      mergedQualityIssues = Array.isArray(firstRes.qualityIssues) ? firstRes.qualityIssues : [];
-      mergedQualityFeedback = firstRes.qualityFeedback || mergedQualityFeedback;
-      if (typeof firstRes.layoutColumns === 'number' && firstRes.layoutColumns >= 1) {
-        detectedLayoutColumns = firstRes.layoutColumns;
-      }
-      if (firstRes.overallNotes) mergedNotes.push(firstRes.overallNotes);
-      allItems.push(...firstRes.items);
+        if (runId !== activeRunIdRef.current) return;
 
-      // Process remaining batches only for sheets > 40 PG or mixed essay sheets
-      const remainingBatches = batches.slice(1);
-      if (remainingBatches.length > 0) {
-        for (let idx = 0; idx < remainingBatches.length; idx++) {
-          if (idx > 0) await new Promise((r) => setTimeout(r, 250));
-          const batch = remainingBatches[idx];
-          const bStart = batch[0]?.number ?? 1;
-          const bEnd = batch[batch.length - 1]?.number ?? bStart;
-          const stepNumber = idx + 2;
-          const batchLabel = `Mengoreksi no. ${bStart}–${bEnd} (${stepNumber}/${batches.length})`;
-          setGradingProgress(`${batchLabel}...`);
+        if (firstData.photoRejected) {
+          setPhotoRejection({
+            qualityStatus: firstData.qualityStatus || 'blurry',
+            qualityIssues: Array.isArray(firstData.qualityIssues) ? firstData.qualityIssues : [],
+            qualityFeedback: firstData.qualityFeedback || 'Foto kurang jelas. Silakan foto ulang.'
+          });
+          showToast('Foto ditolak karena kurang layak dibaca. Silakan ambil foto ulang.', 'error');
+          return;
+        }
 
-          const data = await requestGradeBatch({
-            uploadBlob,
-            getCompactVariant,
-            fileName: selectedFile.name || 'lembar_jawaban.jpg',
-            mimeType: uploadMimeType,
-            base64DataUrl: aiDataUrl,
-            batchItems: batch,
-            skipQualityCheck: true,
-            sheetFirstNumber,
-            sheetLastNumber,
-            batchLabel: `Koreksi no. ${bStart}–${bEnd}`
+        const firstRes = firstData.result as GradingResult;
+        if (!firstRes || !Array.isArray(firstRes.items)) {
+          throw new Error(`Hasil koreksi untuk no. ${firstBatchStart}–${firstBatchEnd} tidak lengkap. Silakan coba lagi.`);
+        }
+        mergedQualityStatus = firstRes.qualityStatus || 'good';
+        mergedQualityIssues = Array.isArray(firstRes.qualityIssues) ? firstRes.qualityIssues : [];
+        mergedQualityFeedback = firstRes.qualityFeedback || mergedQualityFeedback;
+        if (typeof firstRes.layoutColumns === 'number' && firstRes.layoutColumns >= 1) {
+          detectedLayoutColumns = firstRes.layoutColumns;
+        }
+        if (firstRes.overallNotes) mergedNotes.push(firstRes.overallNotes);
+        allItems.push(...firstRes.items);
+
+        // Process remaining batches only for sheets > 40 PG or mixed essay sheets
+        const remainingBatches = batches.slice(1);
+        if (remainingBatches.length > 0) {
+          for (let idx = 0; idx < remainingBatches.length; idx++) {
+            if (idx > 0) await new Promise((r) => setTimeout(r, 250));
+            const batch = remainingBatches[idx];
+            const bStart = batch[0]?.number ?? 1;
+            const bEnd = batch[batch.length - 1]?.number ?? bStart;
+            const stepNumber = idx + 2;
+            const batchLabel = `Mengoreksi no. ${bStart}–${bEnd} (${stepNumber}/${batches.length})`;
+            setGradingProgress(`${batchLabel}...`);
+
+            const data = await requestGradeBatch({
+              uploadBlob,
+              getCompactVariant,
+              fileName: selectedFile.name || 'lembar_jawaban.jpg',
+              mimeType: uploadMimeType,
+              base64DataUrl: aiDataUrl,
+              batchItems: batch,
+              skipQualityCheck: true,
+              sheetFirstNumber,
+              sheetLastNumber,
+              batchLabel: `Koreksi no. ${bStart}–${bEnd}`
+            });
+            if (runId !== activeRunIdRef.current) return;
+            const batchRes = data.result as GradingResult;
+            if (!batchRes || !Array.isArray(batchRes.items)) {
+              throw new Error(`Hasil koreksi untuk no. ${bStart}–${bEnd} tidak lengkap. Silakan coba lagi.`);
+            }
+            if (batchRes.overallNotes) mergedNotes.push(batchRes.overallNotes);
+            allItems.push(...batchRes.items);
+          }
+        }
+      } catch (batchErr: any) {
+        const errCode = typeof batchErr?.code === 'string' ? batchErr.code : '';
+        if ((errCode === 'AI_CONFIG' || errCode === 'NOT_FOUND') && !isPdf) {
+          // Automatic zero-API-key client-side CV grid scanner fallback (works offline/Vercel/Median without env vars)
+          setGradingProgress('Memindai tabel lembar jawaban langsung di perangkat...');
+          const localOut = await runLocalGridPhotoGrading({
+            blob: uploadBlob,
+            dataUrl: originalDataUrl || aiDataUrl,
+            answerKey: sortedKey.map((k) => ({
+              number: k.number,
+              type: k.type,
+              correctAnswer: k.correctAnswer,
+              points: k.points
+            })),
+            rotationDeg
           });
           if (runId !== activeRunIdRef.current) return;
-          const batchRes = data.result as GradingResult;
-          if (!batchRes || !Array.isArray(batchRes.items)) {
-            throw new Error(`Hasil koreksi untuk no. ${bStart}–${bEnd} tidak lengkap. Silakan coba lagi.`);
+
+          usedLocalFallback = true;
+          mergedQualityStatus = localOut.result.qualityStatus;
+          mergedQualityIssues = localOut.result.qualityIssues;
+          mergedQualityFeedback = localOut.result.qualityFeedback;
+          detectedLayoutColumns = localOut.result.layoutColumns;
+          if (localOut.result.overallNotes) mergedNotes.push(localOut.result.overallNotes);
+          allItems.push(...(localOut.result.items as GradedItem[]));
+
+          const mcqTotal = sortedKey.filter((k) => k.type === 'multiple_choice').length;
+          if (localOut.gridTablesDetected > 0) {
+            setLocalScanBanner(
+              `Mode Pemindai LJK Lokal aktif (tanpa API key server): ${localOut.gridTablesDetected} blok tabel dan ${localOut.matchedMcqCount}/${mcqTotal} nomor pilihan ganda terbaca langsung di perangkat. Silakan periksa potongan foto atau soal yang ditandai sebelum menyimpan.`
+            );
+          } else {
+            setLocalScanBanner(
+              'Mode Koreksi Lokal aktif: garis tabel kotak tidak terbaca jelas pada foto ini, silakan ketuk jawaban per nomor sambil melihat foto asli.'
+            );
           }
-          if (batchRes.overallNotes) mergedNotes.push(batchRes.overallNotes);
-          allItems.push(...batchRes.items);
+        } else {
+          throw batchErr;
         }
       }
 
@@ -2479,7 +2531,7 @@ export default function OfflineGrader() {
       // Display clear answers IMMEDIATELY without waiting for ambiguous recheck
       setGradingResult(combinedResult);
 
-      // Targeted Pass-2 recheck ONLY on ambiguous/flagged items (1..8 rows) in background
+      // Targeted Pass-2 recheck ONLY on ambiguous/flagged items (1..8 rows) when AI server active
       const ambiguousNumbers = itemsWithEvidence
         .filter(
           (it) =>
@@ -2492,7 +2544,7 @@ export default function OfflineGrader() {
         )
         .map((it) => it.number);
 
-      if (ambiguousNumbers.length > 0 && ambiguousNumbers.length <= 8 && !isPdf) {
+      if (!usedLocalFallback && ambiguousNumbers.length > 0 && ambiguousNumbers.length <= 8 && !isPdf) {
         showToast(
           `Pembacaan utama selesai (${formatGraderScoreId(totals.scoreScale100)}). Memeriksa ulang ${ambiguousNumbers.length} nomor meragukan secara otomatis...`,
           'success'
@@ -2502,6 +2554,11 @@ export default function OfflineGrader() {
           runId,
           baseItems: itemsWithEvidence
         });
+      } else if (usedLocalFallback) {
+        showToast(
+          `Pemindaian foto lokal selesai! Nilai sementara: ${formatGraderScoreId(totals.scoreScale100)} (${totals.correctCount} benar). Periksa soal bertanda verifikasi sebelum Simpan.`,
+          totals.verificationRequiredCount > 0 ? 'error' : 'success'
+        );
       } else if (totals.verificationRequiredCount > 0) {
         showToast(
           `Koreksi terbaca (${formatGraderScoreId(totals.scoreScale100)}). Ada ${totals.verificationRequiredCount} soal yang perlu diverifikasi guru sebelum disimpan.`,
@@ -2569,6 +2626,7 @@ export default function OfflineGrader() {
     }));
     const totals = computeGraderSummaryTotals(items, null);
     setGradingError(null);
+    setLocalScanBanner('');
     setPhotoRejection(null);
     setResultFilter('all');
     setManualScoreOverride('');
@@ -3046,6 +3104,7 @@ export default function OfflineGrader() {
     const overrideText = isOverridden ? String(roundScoreMax2(rec.scoreScale100)) : '';
     setManualScoreOverride(overrideText);
     setEditingScoreInline(false);
+    setLocalScanBanner('');
 
     const totals = computeGraderSummaryTotals(
       loadedItems,
@@ -3431,6 +3490,7 @@ export default function OfflineGrader() {
     setLastImageEnhanced(false);
     setRotationDeg(0);
     setGradingResult(null);
+    setLocalScanBanner('');
     setIsRechecking(false);
     setRecheckStatusText('');
     setRecheckingNumber(null);
@@ -4505,6 +4565,7 @@ export default function OfflineGrader() {
                               setPreviewUrl('');
                               setOrientedPhotoDataUrl('');
                               setGradingResult(null);
+                              setLocalScanBanner('');
                               setPhotoRejection(null);
                               setTeacherApprovedFinal(false);
                             }}
@@ -4637,7 +4698,7 @@ export default function OfflineGrader() {
                     </button>
                   )}
 
-                  {unverifiedItems.length > 0 && selectedFile && selectedFile.type !== 'application/pdf' && (
+                  {unverifiedItems.length > 0 && selectedFile && selectedFile.type !== 'application/pdf' && !localScanBanner && (
                     <button
                       type="button"
                       disabled={isRechecking}
@@ -4667,6 +4728,12 @@ export default function OfflineGrader() {
               </div>
 
               <div className="p-4 sm:p-5 space-y-4">
+                {localScanBanner && (
+                  <div className="p-3 rounded-xl bg-indigo-50/80 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/70 text-xs text-indigo-900 dark:text-indigo-200 flex items-start gap-2.5">
+                    <Sparkles className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
+                    <p className="leading-relaxed font-medium">{localScanBanner}</p>
+                  </div>
+                )}
                 {/* Summary Score Strip (6 tiles incl. Ganda + manual score override) */}
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 tabular-nums">
                   <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 text-center relative">
