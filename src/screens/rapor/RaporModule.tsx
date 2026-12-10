@@ -8,6 +8,7 @@ import {
   Archive,
   Award,
   BookOpen,
+  Building2,
   CalendarCheck,
   CheckCircle2,
   ChevronLeft,
@@ -19,7 +20,6 @@ import {
   FileText,
   HeartHandshake,
   History,
-  Image as ImageIcon,
   LayoutDashboard,
   Loader2,
   Lock,
@@ -74,6 +74,7 @@ import {
   resolveEffectiveRaporSettingsForClass,
   saveRaporRecord,
   saveRaporSignature,
+  saveSchoolIdentitySettings,
   subscribeClassSubjects,
   subscribeGradeDocsForRapor,
   subscribeRaporSettings,
@@ -82,6 +83,7 @@ import {
 } from '../../lib/raporService';
 import { extractSemesterGrades } from '../../lib/gradeSync';
 import RaporDocumentView from '../../components/rapor/RaporDocumentView';
+import RaporTabsNav from '../../components/rapor/RaporTabsNav';
 import { downloadRaporPdf } from '../../lib/raporPdfGenerator';
 
 export type RaporSection =
@@ -236,6 +238,13 @@ export default function RaporModule({ section }: RaporModuleProps) {
     offsetY: number;
   } | null>(null);
   const [savingQuickSig, setSavingQuickSig] = useState<boolean>(false);
+  const [showQuickSchoolPanel, setShowQuickSchoolPanel] = useState<boolean>(false);
+  const [quickSchoolIdentity, setQuickSchoolIdentity] = useState<{
+    namaSekolah: string;
+    alamatSekolah: string;
+    subLokasi: string;
+  } | null>(null);
+  const [savingQuickSchool, setSavingQuickSchool] = useState<boolean>(false);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [archivePreviewRecord, setArchivePreviewRecord] = useState<RaporRecord | null>(null);
 
@@ -352,16 +361,24 @@ export default function RaporModule({ section }: RaporModuleProps) {
     return out;
   }, [gradeDocsByStudentMap, semester]);
 
-  // Pengaturan Rapor efektif untuk kelas aktif (mapel yang dihapus hilang, mapel baru muncul!)
-  const effectiveSettings = useMemo(
-    () =>
-      resolveEffectiveRaporSettingsForClass(
-        settings,
-        classSubjectsInfo.subjects,
-        classSubjectsInfo.kkmMap
-      ),
-    [settings, classSubjectsInfo]
-  );
+  // Pengaturan Rapor efektif untuk kelas aktif (mapel yang dihapus hilang, mapel baru muncul + pratinjau langsung nama/alamat sekolah!)
+  const effectiveSettings = useMemo(() => {
+    const baseEff = resolveEffectiveRaporSettingsForClass(
+      settings,
+      classSubjectsInfo.subjects,
+      classSubjectsInfo.kkmMap
+    );
+    if (!quickSchoolIdentity) return baseEff;
+    return {
+      ...baseEff,
+      identity: {
+        ...baseEff.identity,
+        namaSekolah: quickSchoolIdentity.namaSekolah,
+        alamatSekolah: quickSchoolIdentity.alamatSekolah,
+        subLokasi: quickSchoolIdentity.subLokasi,
+      },
+    };
+  }, [settings, classSubjectsInfo, quickSchoolIdentity]);
 
   // Pilih siswa pertama secara otomatis bila belum ada yang terpilih atau pindah kelas
   useEffect(() => {
@@ -535,6 +552,47 @@ export default function RaporModule({ section }: RaporModuleProps) {
       notify(err?.message || 'Gagal menyimpan ukuran tanda tangan.', 'error');
     } finally {
       setSavingQuickSig(false);
+    }
+  };
+
+  const handleToggleQuickSchoolPanel = () => {
+    setShowQuickSchoolPanel((prev) => {
+      const next = !prev;
+      if (next && !quickSchoolIdentity) {
+        setQuickSchoolIdentity({
+          namaSekolah: settings.identity.namaSekolah || '',
+          alamatSekolah: settings.identity.alamatSekolah || '',
+          subLokasi: settings.identity.subLokasi || '',
+        });
+      }
+      return next;
+    });
+  };
+
+  const handleSaveQuickSchoolIdentity = async () => {
+    const val = quickSchoolIdentity || {
+      namaSekolah: settings.identity.namaSekolah,
+      alamatSekolah: settings.identity.alamatSekolah,
+      subLokasi: settings.identity.subLokasi,
+    };
+    if (!val.namaSekolah.trim()) {
+      notify('Nama sekolah tidak boleh kosong.', 'error');
+      return;
+    }
+    setSavingQuickSchool(true);
+    try {
+      await saveSchoolIdentitySettings({
+        namaSekolah: val.namaSekolah,
+        alamatSekolah: val.alamatSekolah,
+        subLokasi: val.subLokasi,
+        actorName,
+      });
+      setQuickSchoolIdentity(null);
+      notify('Nama sekolah & alamat sekolah untuk rapor berhasil disimpan dan tersinkronisasi!');
+    } catch (err: any) {
+      notify(err?.message || 'Gagal menyimpan identitas sekolah.', 'error');
+    } finally {
+      setSavingQuickSchool(false);
     }
   };
 
@@ -1113,60 +1171,17 @@ export default function RaporModule({ section }: RaporModuleProps) {
   return (
     <div className="space-y-5">
       {/* Header Halaman (disembunyikan saat print) */}
-      <div className="no-print flex flex-col lg:flex-row lg:items-end justify-between gap-4">
-        <div>
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Rapor Siswa / {meta.shortLabel}
-          </p>
-          <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-100 mt-0.5">
-            {meta.title}
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">{meta.subtitle}</p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <Link
-            to={`${basePath}/desain`}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap"
-          >
-            <ImageIcon className="w-3.5 h-3.5" />
-            <span>Desain &amp; Logo</span>
-          </Link>
-          <Link
-            to={`${basePath}/tanda-tangan`}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap"
-          >
-            <PenTool className="w-3.5 h-3.5" />
-            <span>Tanda Tangan</span>
-          </Link>
-        </div>
+      <div className="no-print">
+        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+          Rapor Siswa / {meta.shortLabel}
+        </p>
+        <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-100 mt-0.5">
+          {meta.title}
+        </h1>
+        <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">{meta.subtitle}</p>
       </div>
 
-      {/* Bilah Submenu Cepat (Desktop & Mobile Horizontal Scroll) */}
-      <div className="no-print overflow-x-auto pb-1 -mx-1 px-1">
-        <div className="inline-flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg min-w-max">
-          {(Object.keys(SECTION_META) as RaporSection[]).map((key) => {
-            const active = section === key;
-            const disabledSem1 = key === 'kenaikan' && semester === '1';
-            return (
-              <button
-                key={key}
-                type="button"
-                onClick={() => navigate(`${basePath}/${key}`)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                  active
-                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-2xs'
-                    : disabledSem1
-                      ? 'text-slate-400 dark:text-slate-600 hover:text-slate-500'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
-              >
-                {SECTION_META[key].shortLabel}
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      <RaporTabsNav basePath={basePath} active={section} semester={semester} />
 
       {/* Bilah Konteks Alur Pengisian: Tahun Pelajaran -> Semester -> Kelas -> Siswa */}
       <div className="no-print bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
@@ -2557,6 +2572,18 @@ export default function RaporModule({ section }: RaporModuleProps) {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                onClick={handleToggleQuickSchoolPanel}
+                className={`inline-flex items-center gap-2 px-3 py-2 text-xs sm:text-sm font-medium rounded-lg border cursor-pointer whitespace-nowrap transition-colors ${
+                  showQuickSchoolPanel
+                    ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border-indigo-300 dark:border-indigo-700'
+                    : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Building2 className="w-4 h-4" />
+                <span>Nama &amp; Alamat Sekolah</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setShowQuickSigPanel((v) => !v)}
                 className={`inline-flex items-center gap-2 px-3 py-2 text-xs sm:text-sm font-medium rounded-lg border cursor-pointer whitespace-nowrap transition-colors ${
                   showQuickSigPanel
@@ -2590,6 +2617,95 @@ export default function RaporModule({ section }: RaporModuleProps) {
               </button>
             </div>
           </div>
+
+          {/* Panel Cepat Atur Nama Sekolah & Alamat Sekolah di Rapot */}
+          {showQuickSchoolPanel && (
+            <div className="no-print bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800/70 rounded-xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    Pengaturan Nama Sekolah &amp; Alamat Sekolah pada Rapor
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Perubahan langsung terlihat pada pratinjau rapor di bawah dan otomatis dipakai pada unduh PDF serta halaman Pengaturan Sekolah.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Link
+                    to={`${basePath}/desain`}
+                    className="px-2.5 py-1.5 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
+                  >
+                    Desain Lengkap (Logo &amp; Watermark)
+                  </Link>
+                  <button
+                    type="button"
+                    disabled={savingQuickSchool}
+                    onClick={handleSaveQuickSchoolIdentity}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg cursor-pointer"
+                  >
+                    {savingQuickSchool ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                    <span>Simpan Identitas Sekolah</span>
+                  </button>
+                </div>
+              </div>
+
+              {draft.status === 'final' && (
+                <div className="px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-300">
+                  Catatan: Rapor siswa ini berstatus <strong>Final</strong> (memakai arsip snapshot saat finalisasi). Untuk menerapkan nama/alamat baru pada arsip final, gunakan menu Arsip &rarr; Perbarui Arsip atau Buka Kembali ke Draft.
+                </div>
+              )}
+
+              {(() => {
+                const cur = quickSchoolIdentity || {
+                  namaSekolah: settings.identity.namaSekolah || '',
+                  alamatSekolah: settings.identity.alamatSekolah || '',
+                  subLokasi: settings.identity.subLokasi || '',
+                };
+                const setId = (patch: Partial<typeof cur>) =>
+                  setQuickSchoolIdentity({ ...cur, ...patch });
+                return (
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                    <div className="md:col-span-2">
+                      <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Nama Sekolah (Tampil di Kop &amp; Identitas Rapor)
+                      </label>
+                      <input
+                        type="text"
+                        value={cur.namaSekolah}
+                        onChange={(e) => setId({ namaSekolah: e.target.value })}
+                        placeholder="Contoh: Sekolah Islam Miftahussalam"
+                        className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Lokasi / Sub-Judul Kop (Opsional)
+                      </label>
+                      <input
+                        type="text"
+                        value={cur.subLokasi}
+                        onChange={(e) => setId({ subLokasi: e.target.value })}
+                        placeholder="KOTAYASA"
+                        className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </div>
+                    <div className="md:col-span-3">
+                      <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Alamat Sekolah (Tampil di Kop &amp; Identitas Rapor)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={cur.alamatSekolah}
+                        onChange={(e) => setId({ alamatSekolah: e.target.value })}
+                        placeholder="Contoh: Jln. Dipawikrama Komplek Islamic Centre, Kotayasa RT 01/2, Sumbang"
+                        className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-none"
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
 
           {/* Panel Cepat Atur Ukuran Tanda Tangan Langsung pada Pratinjau */}
           {showQuickSigPanel && (

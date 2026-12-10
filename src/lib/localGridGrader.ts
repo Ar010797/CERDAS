@@ -21,6 +21,10 @@ export interface LocalGradedItem {
   number: number;
   printedNumber?: number | null;
   numberMismatch?: boolean;
+  printedNumberConfirmed?: boolean;
+  zoomValidated?: boolean;
+  bboxLocked?: boolean;
+  shiftWarning?: string;
   type: 'multiple_choice' | 'essay';
   correctAnswer: string;
   maxPoints: number;
@@ -40,6 +44,19 @@ export interface LocalGradedItem {
   confidencePercent?: number;
   feedback: string;
   bbox?: LocalGridBBox;
+}
+
+export interface DetectedTableBlockGeometry {
+  xLeft: number;
+  xRight: number;
+  yTop: number;
+  yBot: number;
+  tl: { x: number; y: number };
+  tr: { x: number; y: number };
+  br: { x: number; y: number };
+  bl: { x: number; y: number };
+  rowCount: number;
+  optCols: number;
 }
 
 export interface LocalGridScanSummary {
@@ -72,6 +89,13 @@ export interface LocalGridScanOutput {
   gridRowsDetected: number;
   matchedMcqCount: number;
   appliedAngleDeg: number;
+  zoomValidation?: ZoomValidationSummary;
+}
+
+export interface ZoomValidationSummary {
+  validatedCount: number;
+  flaggedCount: number;
+  flaggedNumbers: number[];
 }
 
 interface VerticalSegment {
@@ -101,11 +125,13 @@ interface DetectedRowCandidate {
   slope: number;
   cells: CellMetrics[];
   optCols: number;
+  noCellInkDens: number;
 }
 
-interface TableDetectionPass {
+export interface TableDetectionPass {
   angleDeg: number;
   tables: DetectedRowCandidate[][];
+  blockGeometries: DetectedTableBlockGeometry[];
   totalRows: number;
   avgSlope: number;
 }
@@ -116,7 +142,7 @@ const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E'] as const;
  * Bradley-Roth integral-image adaptive thresholding.
  * Returns Uint8Array where 1 = dark ink/border pixel, 0 = light paper background.
  */
-function bradleyThreshold(
+export function bradleyThreshold(
   gray: Uint8Array,
   w: number,
   h: number,
@@ -285,7 +311,7 @@ function measureBorderCenterX(
 /**
  * Detect printed bordered MCQ table blocks and rows on a binary ink map.
  */
-function detectTablesAtAngle(
+export function detectTablesAtAngle(
   gray: Uint8Array,
   w: number,
   h: number,
@@ -339,13 +365,13 @@ function detectTablesAtAngle(
     }
   }
 
-  // Merge neighboring columns belonging to the same border line using exact interval midpoint (zero drift!)
-  const vSegs: VerticalSegment[] = [];
+  // Merge neighboring columns belonging to the same border line
+  const rawMergedSegs: VerticalSegment[] = [];
   for (const s of rawSegs) {
-    const match = vSegs.find(
+    const match = rawMergedSegs.find(
       (c) =>
-        Math.abs(s.x - c.xMax) <= 4 &&
-        Math.min(s.y2, c.y2) - Math.max(s.y1, c.y1) > Math.round(minSegLen * 0.5)
+        Math.abs(s.x - c.xMax) <= 5 &&
+        Math.min(s.y2, c.y2) - Math.max(s.y1, c.y1) > Math.round(minSegLen * 0.4)
     );
     if (match) {
       match.xMin = Math.min(match.xMin, s.x);
@@ -355,7 +381,7 @@ function detectTablesAtAngle(
       match.y2 = Math.max(match.y2, s.y2);
       match.hitCount = Math.max(match.hitCount, s.hitCount);
     } else {
-      vSegs.push({
+      rawMergedSegs.push({
         x: s.x,
         xMin: s.x,
         xMax: s.x,
@@ -368,13 +394,35 @@ function detectTablesAtAngle(
     }
   }
 
+  // Absorb short parallel border fragments (±7px of a full-height vertical border) so they never split rawBlocks
+  rawMergedSegs.sort((a, b) => (b.y2 - b.y1) - (a.y2 - a.y1) || b.hitCount - a.hitCount);
+  const vSegs: VerticalSegment[] = [];
+  for (const s of rawMergedSegs) {
+    const host = vSegs.find(
+      (k) =>
+        Math.abs(s.x - k.x) <= 7 &&
+        Math.min(s.y2, k.y2) - Math.max(s.y1, k.y1) >= -8
+    );
+    if (host) {
+      host.y1 = Math.min(host.y1, s.y1);
+      host.y2 = Math.max(host.y2, s.y2);
+      host.hitCount = Math.max(host.hitCount, s.hitCount);
+    } else {
+      vSegs.push(s);
+    }
+  }
+
   // Measure sub-pixel top & bottom x centers to handle slight vertical lean on each border line
   for (const s of vSegs) {
     const qSpan = Math.max(10, Math.round((s.y2 - s.y1) * 0.25));
     s.xTop = measureBorderCenterX(bin, w, s.x, s.y1, s.y1 + qSpan);
     s.xBot = measureBorderCenterX(bin, w, s.x, s.y2 - qSpan, s.y2);
   }
-  vSegs.sort((a, b) => a.x - b.x);
+  // Ignore full-height outer photo/paper border shadows along extreme edges so they never merge into Table 1 (No. 1-10)
+  const filteredVSegs = vSegs.filter(
+    (s) => !((s.x < w * 0.018 || s.x > w * 0.982) && s.y2 - s.y1 > h * 0.72)
+  );
+  filteredVSegs.sort((a, b) => a.x - b.x);
 
   // Check horizontal border ink connecting two adjacent vertical segments (splits side-by-side tables cleanly!)
   const hasConnectingHorizontalBorders = (a: VerticalSegment, b: VerticalSegment): boolean => {
@@ -383,8 +431,13 @@ function detectTablesAtAngle(
     const ovStart = Math.max(a.y1, b.y1);
     const ovEnd = Math.min(a.y2, b.y2);
     const ov = ovEnd - ovStart;
-    const minH = Math.min(a.y2 - a.y1, b.y2 - b.y1);
-    if (ov < minH * 0.58) return false;
+    const hA = a.y2 - a.y1;
+    const hB = b.y2 - b.y1;
+    const minH = Math.min(hA, hB);
+    const maxH = Math.max(hA, hB);
+    // Reject mismatched height pairs (e.g. page edge shadow 900px tall vs 220px table column)
+    if (maxH > minH * 1.85) return false;
+    if (ov < minH * 0.62) return false;
 
     const checkEdge = (ay: number, by: number): boolean => {
       const span = gapX - 6;
@@ -433,7 +486,7 @@ function detectTablesAtAngle(
   // 2. Group vertical segments connected by horizontal grid lines into tables
   const rawBlocks: VerticalSegment[][] = [];
   let currentBlock: VerticalSegment[] = [];
-  for (const s of vSegs) {
+  for (const s of filteredVSegs) {
     if (currentBlock.length === 0) {
       currentBlock = [s];
     } else {
@@ -450,7 +503,7 @@ function detectTablesAtAngle(
 
   const candidateBlocks = rawBlocks.filter((blk) => blk.length >= 4);
   if (candidateBlocks.length === 0) {
-    return { angleDeg, tables: [], totalRows: 0, avgSlope: 0 };
+    return { angleDeg, tables: [], blockGeometries: [], totalRows: 0, avgSlope: 0 };
   }
 
   // Sort tables in reading order: group vertically overlapping tables into horizontal bands, then left->right
@@ -499,6 +552,7 @@ function detectTablesAtAngle(
   const targetOptCols = use5Opts ? 5 : 4;
 
   const detectedTables: DetectedRowCandidate[][] = [];
+  const blockGeometries: DetectedTableBlockGeometry[] = [];
   let slopeSum = 0;
   let slopeCount = 0;
 
@@ -662,8 +716,9 @@ function detectTablesAtAngle(
         const cw = x2 - x1;
         const cxMid = (x1 + x2) / 2;
 
-        const padX = Math.max(3, Math.round(cw * 0.16));
-        const padY = Math.max(3, Math.round(rh * 0.16));
+        // Slightly deeper interior inset keeps border lines and adjacent-row bleed out of X/letter cells
+        const padX = Math.max(3, Math.round(cw * 0.18));
+        const padY = Math.max(3, Math.round(rh * 0.17));
         const ix1 = x1 + padX;
         const ix2 = x2 - padX;
         const iy1 = Math.round(y1Base + topRSlope * (cxMid - xLeft)) + padY;
@@ -704,26 +759,70 @@ function detectTablesAtAngle(
         cells.push({ idx: c, innerDens, outerDens, midBarDens, score });
       }
 
+      // Measure ink inside printed question number cell [xLeft .. colSegs[0].x]
+      const noLeftX = Math.round(interpSegX(leftSeg, rowYMid));
+      const noRightX = Math.round(interpSegX(colSegs[0], rowYMid));
+      const noW = noRightX - noLeftX;
+      let noCellInkDens = 0.1;
+      if (noW >= 12) {
+        const noPadX = Math.max(3, Math.round(noW * 0.16));
+        const noPadY = Math.max(3, Math.round(rh * 0.17));
+        const noCx = (noLeftX + noRightX) / 2;
+        const ny1 = Math.round(y1Base + topRSlope * (noCx - xLeft)) + noPadY;
+        const ny2 = Math.round(y2Base + botRSlope * (noCx - xLeft)) - noPadY;
+        let noTot = 0;
+        let noDark = 0;
+        for (let py = ny1; py <= ny2; py++) {
+          if (py < 0 || py >= h) continue;
+          const rowOff = py * w;
+          for (let px = noLeftX + noPadX; px <= noRightX - noPadX; px++) {
+            if (px < 0 || px >= w) continue;
+            noTot++;
+            if (bin[rowOff + px]) noDark++;
+          }
+        }
+        noCellInkDens = noTot > 0 ? noDark / noTot : 0;
+      }
+
+      // Tight row bounding box without excessive tilt inflation (adjacent rows never bleed into Zoom crop)
       const rowShiftMid = rowSlopeMid * (midTableX - xLeft);
+      const tiltTol = Math.min(Math.round(rh * 0.16), Math.round(Math.abs(rowSlopeMid * tw * 0.32)));
       tableRows.push({
         xLeft,
         xRight,
-        yTop: Math.round(y1Base + rowShiftMid - Math.abs(rowSlopeMid * tw * 0.5)),
-        yBottom: Math.round(y2Base + rowShiftMid + Math.abs(rowSlopeMid * tw * 0.5)),
+        yTop: Math.round(y1Base + rowShiftMid - tiltTol),
+        yBottom: Math.round(y2Base + rowShiftMid + tiltTol),
         slope: rowSlopeMid,
         cells,
-        optCols
+        optCols,
+        noCellInkDens
       });
     }
 
     if (tableRows.length > 0) {
       detectedTables.push(tableRows);
+      const topLeftY = cleanHLines[0];
+      const botLeftY = cleanHLines[cleanHLines.length - 1];
+      const topRightY = Math.round(topLeftY + getRowSlope(topLeftY) * tw);
+      const botRightY = Math.round(botLeftY + getRowSlope(botLeftY) * tw);
+      blockGeometries.push({
+        xLeft,
+        xRight,
+        yTop: Math.min(topLeftY, topRightY),
+        yBot: Math.max(botLeftY, botRightY),
+        tl: { x: Math.round(interpSegX(leftSeg, topLeftY)), y: topLeftY },
+        tr: { x: Math.round(interpSegX(rightSeg, topRightY)), y: topRightY },
+        br: { x: Math.round(interpSegX(rightSeg, botRightY)), y: botRightY },
+        bl: { x: Math.round(interpSegX(leftSeg, botLeftY)), y: botLeftY },
+        rowCount: tableRows.length,
+        optCols
+      });
     }
   }
 
   const totalRows = detectedTables.reduce((acc, t) => acc + t.length, 0);
   const avgSlope = slopeCount > 0 ? slopeSum / slopeCount : 0;
-  return { angleDeg, tables: detectedTables, totalRows, avgSlope };
+  return { angleDeg, tables: detectedTables, blockGeometries, totalRows, avgSlope };
 }
 
 /**
@@ -787,6 +886,9 @@ export function scanGridAnswerSheetFromGray(
         number: keyItem.number,
         printedNumber: keyItem.number,
         numberMismatch: false,
+        printedNumberConfirmed: false,
+        zoomValidated: false,
+        bboxLocked: true,
         type: 'multiple_choice',
         correctAnswer: targetKey,
         maxPoints: maxPts,
@@ -827,11 +929,15 @@ export function scanGridAnswerSheetFromGray(
       top2.score >= Math.max(0.11, baseline * 1.65) &&
       top1.innerDens > top2.innerDens * 1.38;
 
-    const absFloor = Math.max(0.086, baseline * 1.48);
-    const relFloor = Math.max(absFloor, top1.score * 0.5);
+    const absFloor = Math.max(0.092, baseline * 1.52);
+    const relFloor = Math.max(absFloor, top1.score * 0.56);
     const active = isHeavyCancellation
       ? [top1, top2]
-      : ranked.filter((c) => c.score >= relFloor);
+      : ranked.filter(
+          (c, rankIdx) =>
+            c.score >= relFloor &&
+            (rankIdx === 0 || c.outerDens >= 0.068 || c.score >= top1.score * 0.68)
+        );
 
     const bbox = mapRotatedBoxToOriginalNormalized(
       row.xLeft,
@@ -843,6 +949,7 @@ export function scanGridAnswerSheetFromGray(
       bestPass.angleDeg
     );
 
+    const printedNumberConfirmed = row.noCellInkDens >= 0.008 && row.noCellInkDens <= 0.65;
     let detectedAnswer = '';
     let detectionStatus: GraderDetectionStatus = 'clear';
     let needsVerification = false;
@@ -903,6 +1010,13 @@ export function scanGridAnswerSheetFromGray(
       feedback = `Terdeteksi tanda lebih dari satu (${activeMarks.join(', ')}). Mohon verifikasi guru.`;
     }
 
+    if (!printedNumberConfirmed) {
+      needsVerification = true;
+      confidence = 'low';
+      confidencePercent = Math.min(confidencePercent, 55);
+      feedback = `Area nomor tercetak no. ${keyItem.number} kurang terbaca jelas pada potongan tabel — harap pastikan posisi baris.`;
+    }
+
     const isAnswerOption = OPTION_LETTERS.includes(detectedAnswer as (typeof OPTION_LETTERS)[number]);
     const isCorrect = isAnswerOption && detectedAnswer === targetKey;
     const earnedPoints = isCorrect ? maxPts : 0;
@@ -917,6 +1031,9 @@ export function scanGridAnswerSheetFromGray(
       number: keyItem.number,
       printedNumber: keyItem.number,
       numberMismatch: false,
+      printedNumberConfirmed,
+      zoomValidated: printedNumberConfirmed,
+      bboxLocked: true,
       type: 'multiple_choice',
       correctAnswer: targetKey,
       maxPoints: maxPts,
@@ -949,6 +1066,9 @@ export function scanGridAnswerSheetFromGray(
       number: eKey.number,
       printedNumber: eKey.number,
       numberMismatch: false,
+      printedNumberConfirmed: true,
+      zoomValidated: true,
+      bboxLocked: true,
       type: 'essay',
       correctAnswer: String(eKey.correctAnswer || '').trim(),
       maxPoints: maxPts,
@@ -971,7 +1091,9 @@ export function scanGridAnswerSheetFromGray(
   }
 
   gradedItems.sort((a, b) => a.number - b.number);
-  const totals = computeGraderSummaryTotals(gradedItems, null);
+  const validated = validateItemsZoomConsistency(gray, w, h, gradedItems);
+  const finalItems = validated.items;
+  const totals = computeGraderSummaryTotals(finalItems, null);
 
   const absAngle = Math.abs(bestPass.angleDeg);
   const hasTiltedRows = absAngle > 0.5 || Math.abs(bestPass.avgSlope) > 0.025;
@@ -995,6 +1117,7 @@ export function scanGridAnswerSheetFromGray(
     gridRowsDetected: totalRows,
     matchedMcqCount,
     appliedAngleDeg: bestPass.angleDeg,
+    zoomValidation: validated.summary,
     result: {
       isPhotoAcceptable: true,
       qualityStatus: tables.length === 0 ? 'blurry' : hasTiltedRows ? 'tilted' : 'good',
@@ -1021,7 +1144,176 @@ export function scanGridAnswerSheetFromGray(
       scoreScale100: totals.scoreScale100,
       usesEqualWeights: totals.usesEqualWeights,
       manualScoreOverridden: false,
-      items: gradedItems
+      items: finalItems
+    }
+  };
+}
+
+/**
+ * Verify that every MCQ row's cropped bounding box is unique, ordered monotonically inside its column,
+ * does not collide/shift onto an adjacent row, and contains printed-number ink on the left side.
+ * NEVER shifts coordinates or alters detected answers; flags unverified rows as PERLU VERIFIKASI.
+ */
+export function validateItemsZoomConsistency<
+  T extends {
+    number: number;
+    printedNumber?: number | null;
+    numberMismatch?: boolean;
+    type: string;
+    needsVerification: boolean;
+    feedback: string;
+    bbox?: LocalGridBBox;
+    shiftWarning?: string;
+    zoomValidated?: boolean;
+    bboxLocked?: boolean;
+  }
+>(gray: Uint8Array, w: number, h: number, items: T[]): { items: T[]; summary: ZoomValidationSummary } {
+  const mcqWithBox = items.filter((it) => it.type === 'multiple_choice' && it.bbox);
+  if (mcqWithBox.length === 0) {
+    return {
+      items: items.map((it) => ({ ...it, bboxLocked: true, zoomValidated: it.type === 'essay' })),
+      summary: { validatedCount: 0, flaggedCount: 0, flaggedNumbers: [] }
+    };
+  }
+
+  const radius = Math.max(10, Math.round(w * 0.015));
+  const bin = bradleyThreshold(gray, w, h, radius, 0.1);
+
+  const overlapNumbers = new Set<number>();
+  const nonMonotonicNumbers = new Set<number>();
+
+  // 1. Check unique non-overlapping centers across all MCQ items
+  for (let i = 0; i < mcqWithBox.length; i++) {
+    const a = mcqWithBox[i];
+    const ba = a.bbox!;
+    const wa = Math.max(1, ba.xmax - ba.xmin);
+    const ha = Math.max(1, ba.ymax - ba.ymin);
+    const cxa = (ba.xmin + ba.xmax) / 2;
+    const cya = (ba.ymin + ba.ymax) / 2;
+
+    for (let j = i + 1; j < mcqWithBox.length; j++) {
+      const b = mcqWithBox[j];
+      const bb = b.bbox!;
+      const wb = Math.max(1, bb.xmax - bb.xmin);
+      const hb = Math.max(1, bb.ymax - bb.ymin);
+      const cxb = (bb.xmin + bb.xmax) / 2;
+      const cyb = (bb.ymin + bb.ymax) / 2;
+
+      if (Math.abs(cxa - cxb) < Math.min(wa, wb) * 0.48 && Math.abs(cya - cyb) < Math.min(ha, hb) * 0.42) {
+        overlapNumbers.add(a.number);
+        overlapNumbers.add(b.number);
+      }
+    }
+  }
+
+  // 2. Check monotonic downward order inside each table column
+  const sortedMcq = [...mcqWithBox].sort((a, b) => a.number - b.number);
+  for (let i = 1; i < sortedMcq.length; i++) {
+    const prev = sortedMcq[i - 1];
+    const curr = sortedMcq[i];
+    const bp = prev.bbox!;
+    const bc = curr.bbox!;
+    const colW = Math.max(20, Math.min(bp.xmax - bp.xmin, bc.xmax - bc.xmin));
+    const sameCol = Math.abs((bp.xmin + bp.xmax) / 2 - (bc.xmin + bc.xmax) / 2) < colW * 0.55;
+    if (sameCol && curr.number - prev.number <= 3) {
+      const prevCy = (bp.ymin + bp.ymax) / 2;
+      const currCy = (bc.ymin + bc.ymax) / 2;
+      if (currCy <= prevCy + 1) {
+        nonMonotonicNumbers.add(prev.number);
+        nonMonotonicNumbers.add(curr.number);
+      }
+    }
+  }
+
+  let validatedCount = 0;
+  const flaggedNumbers: number[] = [];
+
+  const nextItems = items.map((it) => {
+    if (it.type !== 'multiple_choice') {
+      return { ...it, bboxLocked: true, zoomValidated: true };
+    }
+    if (!it.bbox) {
+      flaggedNumbers.push(it.number);
+      return {
+        ...it,
+        bboxLocked: true,
+        zoomValidated: false,
+        needsVerification: true
+      };
+    }
+
+    const b = it.bbox;
+    const bwNorm = b.xmax - b.xmin;
+    const bhNorm = b.ymax - b.ymin;
+    const sx1 = Math.max(0, Math.floor((b.xmin / 1000) * w));
+    const sy1 = Math.max(0, Math.floor((b.ymin / 1000) * h));
+    const sx2 = Math.min(w - 1, Math.ceil((b.xmax / 1000) * w));
+    const sy2 = Math.min(h - 1, Math.ceil((b.ymax / 1000) * h));
+    const pxW = sx2 - sx1;
+    const pxH = sy2 - sy1;
+
+    let leftInkDens = 0;
+    if (pxW >= 24 && pxH >= 8) {
+      const ix1 = sx1 + Math.max(2, Math.round(pxW * 0.03));
+      const ix2 = Math.min(sx2 - 2, sx1 + Math.round(pxW * 0.24));
+      const iy1 = sy1 + Math.max(2, Math.round(pxH * 0.16));
+      const iy2 = sy2 - Math.max(2, Math.round(pxH * 0.16));
+      let tot = 0;
+      let dark = 0;
+      for (let py = iy1; py <= iy2; py++) {
+        const off = py * w;
+        for (let px = ix1; px <= ix2; px++) {
+          tot++;
+          if (bin[off + px]) dark++;
+        }
+      }
+      leftInkDens = tot > 0 ? dark / tot : 0;
+    }
+
+    const badBoxDims = bwNorm < 55 || bhNorm < 7 || bwNorm / Math.max(1, bhNorm) < 1.6;
+    const isOverlap = overlapNumbers.has(it.number);
+    const isOutOfOrder = nonMonotonicNumbers.has(it.number);
+    const missingNoInk = leftInkDens < 0.008 || leftInkDens > 0.7;
+    const hasNumMismatch = Boolean(it.numberMismatch) || Boolean(it.shiftWarning);
+
+    const zoomOk = !badBoxDims && !isOverlap && !isOutOfOrder && !missingNoInk && !hasNumMismatch;
+    if (zoomOk) {
+      validatedCount++;
+      return { ...it, bboxLocked: true, zoomValidated: true };
+    }
+
+    flaggedNumbers.push(it.number);
+    const issueMsg = isOverlap
+      ? `Area potongan bukti no. ${it.number} bertumpukan dengan baris lain — periksa langsung di foto penuh.`
+      : isOutOfOrder
+        ? `Urutan baris foto no. ${it.number} tidak berurutan pada kolom — wajib cek guru.`
+        : badBoxDims
+          ? `Ukuran area foto no. ${it.number} tidak wajar — periksa bukti pada foto penuh.`
+          : missingNoInk
+            ? `Angka nomor tercetak pada area bukti no. ${it.number} kurang terbaca — pastikan kesesuaian baris.`
+            : '';
+
+    const mergedFeedback =
+      issueMsg && !String(it.feedback || '').includes(issueMsg)
+        ? `${it.feedback ? `${it.feedback} ` : ''}${issueMsg}`.trim()
+        : it.feedback;
+
+    return {
+      ...it,
+      bboxLocked: true,
+      zoomValidated: false,
+      needsVerification: true,
+      shiftWarning: it.shiftWarning || issueMsg || undefined,
+      feedback: mergedFeedback
+    };
+  });
+
+  return {
+    items: nextItems,
+    summary: {
+      validatedCount,
+      flaggedCount: flaggedNumbers.length,
+      flaggedNumbers
     }
   };
 }
@@ -1033,6 +1325,56 @@ function loadImageSrc(src: string): Promise<HTMLImageElement> {
     img.onerror = () => reject(new Error('Gagal memuat gambar untuk pemindaian lokal.'));
     img.src = src;
   });
+}
+
+export async function validateItemsZoomConsistencyFromDataUrl<
+  T extends {
+    number: number;
+    printedNumber?: number | null;
+    numberMismatch?: boolean;
+    type: string;
+    needsVerification: boolean;
+    feedback: string;
+    bbox?: LocalGridBBox;
+    shiftWarning?: string;
+    zoomValidated?: boolean;
+    bboxLocked?: boolean;
+  }
+>(imageUrl: string, items: T[]): Promise<{ items: T[]; summary: ZoomValidationSummary }> {
+  if (!imageUrl || items.length === 0) {
+    return {
+      items,
+      summary: { validatedCount: 0, flaggedCount: 0, flaggedNumbers: [] }
+    };
+  }
+  try {
+    const img = await loadImageSrc(imageUrl);
+    const rawW = img.naturalWidth || img.width;
+    const rawH = img.naturalHeight || img.height;
+    if (!rawW || !rawH) {
+      return { items, summary: { validatedCount: 0, flaggedCount: 0, flaggedNumbers: [] } };
+    }
+    const targetW = Math.min(960, Math.max(480, rawW));
+    const scale = targetW / rawW;
+    const w = Math.max(120, Math.round(rawW * scale));
+    const h = Math.max(120, Math.round(rawH * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return { items, summary: { validatedCount: 0, flaggedCount: 0, flaggedNumbers: [] } };
+
+    ctx.drawImage(img, 0, 0, w, h);
+    const rgba = ctx.getImageData(0, 0, w, h).data;
+    const gray = new Uint8Array(w * h);
+    for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
+      gray[i] = Math.round(0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]);
+    }
+    return validateItemsZoomConsistency(gray, w, h, items);
+  } catch {
+    return { items, summary: { validatedCount: 0, flaggedCount: 0, flaggedNumbers: [] } };
+  }
 }
 
 /**

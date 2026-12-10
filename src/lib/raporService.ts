@@ -173,23 +173,93 @@ export async function saveRaporSettings(
   };
   await setDoc(RAPOR_SETTINGS_DOC, payload, { merge: true });
 
-  // Sinkronkan identitas umum ke pengaturan_sekolah/utama agar konsisten seluruh aplikasi
-  await setDoc(
-    SCHOOL_SETTINGS_DOC,
-    {
-      namaSekolah: settings.identity.namaSekolah,
-      namaYayasan: settings.identity.namaYayasan,
-      alamatSekolah: settings.identity.alamatSekolah,
-      nomorTelepon: settings.identity.nomorTelepon,
-      emailSekolah: settings.identity.emailSekolah,
-      academicYear: settings.identity.defaultAcademicYear,
-      tahunAjaran: settings.identity.defaultAcademicYear,
-      semester: settings.identity.defaultSemester === '2' ? 'Genap' : 'Ganjil',
-      logoSekolah: settings.logo.imageUrl || '',
-      updatedAt: new Date().toISOString(),
-    },
-    { merge: true }
-  );
+  // Sinkronkan identitas umum ke pengaturan_sekolah/utama & settings/school agar konsisten seluruh aplikasi
+  await Promise.all([
+    setDoc(
+      SCHOOL_SETTINGS_DOC,
+      {
+        namaSekolah: settings.identity.namaSekolah,
+        namaYayasan: settings.identity.namaYayasan,
+        alamatSekolah: settings.identity.alamatSekolah,
+        nomorTelepon: settings.identity.nomorTelepon,
+        emailSekolah: settings.identity.emailSekolah,
+        academicYear: settings.identity.defaultAcademicYear,
+        tahunAjaran: settings.identity.defaultAcademicYear,
+        semester: settings.identity.defaultSemester === '2' ? 'Genap' : 'Ganjil',
+        logoSekolah: settings.logo.imageUrl || '',
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    ),
+    setDoc(
+      doc(db, 'settings', 'school'),
+      {
+        schoolName: settings.identity.namaSekolah,
+        namaSekolah: settings.identity.namaSekolah,
+        alamatSekolah: settings.identity.alamatSekolah,
+      },
+      { merge: true }
+    ),
+  ]);
+}
+
+/**
+ * Simpan nama sekolah & alamat sekolah untuk rapor secara sinkron ke:
+ *  - rapor_settings/utama (identity)
+ *  - pengaturan_sekolah/utama
+ *  - settings/school
+ */
+export async function saveSchoolIdentitySettings(params: {
+  namaSekolah: string;
+  alamatSekolah: string;
+  subLokasi?: string;
+  namaYayasan?: string;
+  actorName?: string;
+}): Promise<void> {
+  const cleanName = params.namaSekolah.trim();
+  const cleanAddr = params.alamatSekolah.trim();
+  const identityPatch: Record<string, string> = {
+    namaSekolah: cleanName,
+    alamatSekolah: cleanAddr,
+  };
+  if (typeof params.subLokasi === 'string') {
+    identityPatch.subLokasi = params.subLokasi.trim();
+  }
+  if (typeof params.namaYayasan === 'string') {
+    identityPatch.namaYayasan = params.namaYayasan.trim();
+  }
+  const nowIso = new Date().toISOString();
+
+  await Promise.all([
+    setDoc(
+      RAPOR_SETTINGS_DOC,
+      {
+        identity: identityPatch,
+        updatedAt: nowIso,
+        updatedBy: params.actorName || 'Guru/Admin',
+      },
+      { merge: true }
+    ),
+    setDoc(
+      SCHOOL_SETTINGS_DOC,
+      {
+        namaSekolah: cleanName,
+        alamatSekolah: cleanAddr,
+        ...(typeof params.namaYayasan === 'string' ? { namaYayasan: params.namaYayasan.trim() } : {}),
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    ),
+    setDoc(
+      doc(db, 'settings', 'school'),
+      {
+        schoolName: cleanName,
+        namaSekolah: cleanName,
+        alamatSekolah: cleanAddr,
+      },
+      { merge: true }
+    ),
+  ]);
 }
 
 /**

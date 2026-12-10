@@ -11,7 +11,6 @@ import {
   Minus,
   Trash2,
   Filter,
-  Settings,
   RefreshCw,
   Sparkles,
   Camera,
@@ -45,7 +44,6 @@ import {
 } from '../../lib/raporService';
 import { OfflineAssessmentMetaEntry } from '../../lib/offlineGraderUtils';
 import { formatScoreId } from '../../lib/raporTypes';
-import RaporPreviewModal, { RaporStudentInfo } from '../../components/RaporPreviewModal';
 import {
   ALL_AVAILABLE_CLASSES,
   getClassVariants,
@@ -210,7 +208,6 @@ export default function GradesGuru() {
     nipKepalaSekolah: '',
     kkmGlobal: '75',
   });
-  const [previewStudent, setPreviewStudent] = useState<RaporStudentInfo | null>(null);
   const [loading, setLoading] = useState(true);
 
   // Per-mapel spreadsheet draft state
@@ -229,12 +226,10 @@ export default function GradesGuru() {
   const [tempGrades, setTempGrades] = useState<Record<string, GradeSubject>>({});
   const [saving, setSaving] = useState(false);
 
-  // Modal KKM
-  const [isKkmModalOpen, setIsKkmModalOpen] = useState(false);
-  const [savingKkm, setSavingKkm] = useState(false);
-
-  // Modal Kelola Mapel (2-way synced with Rapor & Settings)
+  // Modal Gabungan Kelola Mapel & KKM (2-way synced with Rapor & Settings)
   const [isSubjectsModalOpen, setIsSubjectsModalOpen] = useState(false);
+  const [savingKkm, setSavingKkm] = useState(false);
+  const [uniformKkmInput, setUniformKkmInput] = useState('75');
   const [newSubjectName, setNewSubjectName] = useState('');
   const [newSubjectKkm, setNewSubjectKkm] = useState('75');
   const [newSubjectGroup, setNewSubjectGroup] = useState<'auto' | 'kd' | 'ck'>('auto');
@@ -1650,20 +1645,13 @@ export default function GradesGuru() {
               type="button"
               onClick={() => {
                 setConfirmDeleteSubj(null);
+                setUniformKkmInput(String(classKkmGlobal || schoolSettings?.kkmGlobal || 75));
                 setIsSubjectsModalOpen(true);
               }}
               className="flex items-center gap-1.5 bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-100 dark:hover:bg-amber-900/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 px-3 py-2 rounded-xl transition-colors font-bold text-xs cursor-pointer shadow-2xs"
             >
               <BookOpen className="w-3.5 h-3.5" />
-              <span>Kelola Mapel</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setIsKkmModalOpen(true)}
-              className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 px-3 py-2 rounded-xl transition-colors font-semibold text-xs cursor-pointer shadow-2xs"
-            >
-              <Settings className="w-3.5 h-3.5 text-indigo-500" />
-              <span>Atur KKM</span>
+              <span>Mapel &amp; KKM</span>
             </button>
           </div>
         </div>
@@ -2674,17 +2662,17 @@ export default function GradesGuru() {
         </div>
       )}
 
-      {/* Modal Kelola Mata Pelajaran (Terhubung 2-Arah dengan Rapor & Pengaturan Kelas) */}
+      {/* Modal Terpadu Kelola Mapel & Target KKM (Terhubung 2-Arah dengan Rapor) */}
       {isSubjectsModalOpen && (
         <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
           <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-lg w-full overflow-hidden shadow-2xl border border-slate-100 dark:border-slate-800">
             <div className="p-5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
               <div>
                 <h3 className="text-base font-bold text-slate-800 dark:text-white">
-                  Kelola Mapel — {selectedClass}
+                  Kelola Mapel &amp; KKM — {selectedClass}
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Penambahan &amp; penghapusan mapel otomatis tersinkron ke <b>Rapor</b>, Pengaturan Kelas, Tugas Online, dan Koreksi Foto.
+                  Tambah/hapus mapel &amp; ubah KKM di satu tempat. Otomatis tersinkron ke <b>Rapor</b>, Tugas Online, dan Koreksi Foto.
                 </p>
               </div>
               <button
@@ -2696,7 +2684,7 @@ export default function GradesGuru() {
               </button>
             </div>
 
-            <form onSubmit={handleAddSubjectInModal} className="p-5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 space-y-3">
+            <form onSubmit={handleAddSubjectInModal} className="p-4 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 space-y-2.5">
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                 <input
                   type="text"
@@ -2737,209 +2725,147 @@ export default function GradesGuru() {
               </div>
             </form>
 
-            <div className="p-5 max-h-[45vh] overflow-y-auto space-y-2">
+            <div className="p-4 max-h-[48vh] overflow-y-auto space-y-2.5">
+              {subjects.length > 0 && (
+                <div className="p-3 bg-indigo-50/80 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/80 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-indigo-900 dark:text-indigo-200">Terapkan KKM Seragam</p>
+                    <p className="text-[11px] text-indigo-600 dark:text-indigo-400">
+                      Set seluruh mapel {selectedClass} ke satu nilai KKM
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={50}
+                      max={100}
+                      value={uniformKkmInput}
+                      onChange={(e) => setUniformKkmInput(e.target.value)}
+                      className="w-16 px-2 py-1.5 text-center text-xs font-bold bg-white dark:bg-slate-800 border border-indigo-200 dark:border-indigo-700 rounded-xl text-indigo-700 dark:text-indigo-300 outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const val = Number(uniformKkmInput) || 75;
+                        const updated: Record<string, number> = {};
+                        subjects.forEach((s) => {
+                          updated[s] = val;
+                        });
+                        setKkmMap(updated);
+                      }}
+                      className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold cursor-pointer shrink-0"
+                    >
+                      Terapkan
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {subjects.length === 0 ? (
                 <p className="text-xs text-slate-400 text-center py-6">Belum ada mata pelajaran.</p>
               ) : (
-                subjects.map((subj) => (
-                  <div
-                    key={subj}
-                    className="flex items-center justify-between gap-2 px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-100 dark:border-slate-800"
-                  >
-                    <div>
-                      <p className="text-xs font-bold text-slate-800 dark:text-white">{subj}</p>
-                      <p className="text-[11px] text-slate-400">KKM: {getSubjectKKM(subj)}</p>
-                    </div>
-                    {confirmDeleteSubj === subj ? (
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={savingSubject}
-                          onClick={() => handleRemoveSubjectInModal(subj)}
-                          className="px-2.5 py-1 bg-red-600 hover:bg-red-700 text-white rounded-lg text-[11px] font-bold cursor-pointer"
-                        >
-                          Ya, Hapus
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteSubj(null)}
-                          className="px-2 py-1 bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-[11px] font-semibold cursor-pointer"
-                        >
-                          Batal
-                        </button>
+                subjects.map((subj) => {
+                  const val = kkmMap[subj] !== undefined ? kkmMap[subj] : Number(schoolSettings?.kkmGlobal) || 75;
+                  return (
+                    <div
+                      key={subj}
+                      className="flex items-center justify-between gap-2 px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-100 dark:border-slate-800"
+                    >
+                      <p className="text-xs font-bold text-slate-800 dark:text-white flex-1 truncate">{subj}</p>
+
+                      <div className="flex items-center gap-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-2.5 py-1 rounded-xl shrink-0">
+                        <span className="text-[11px] font-bold text-slate-400">KKM:</span>
+                        <input
+                          type="number"
+                          min={50}
+                          max={100}
+                          value={val}
+                          onChange={(e) => {
+                            const num = Number(e.target.value);
+                            setKkmMap((prev) => ({ ...prev, [subj]: num }));
+                          }}
+                          className="w-11 text-center text-xs font-bold text-indigo-600 dark:text-indigo-400 outline-none bg-transparent"
+                        />
                       </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteSubj(subj)}
-                        className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg transition-colors cursor-pointer"
-                        title={`Hapus mapel ${subj}`}
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    )}
-                  </div>
-                ))
-              )}
-            </div>
 
-            <div className="p-4 border-t border-slate-100 dark:border-slate-800 flex justify-end">
-              <button
-                type="button"
-                onClick={() => setIsSubjectsModalOpen(false)}
-                className="px-5 py-2 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold cursor-pointer"
-              >
-                Selesai
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modal Pengaturan KKM per Mata Pelajaran */}
-      {isKkmModalOpen && (
-        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-          <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-lg w-full overflow-hidden shadow-2xl border border-slate-100 dark:border-slate-800">
-            <div className="p-5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
-              <div>
-                <h3 className="text-base font-bold text-slate-800 dark:text-white">
-                  Target KKM {selectedClass}
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Perubahan KKM langsung sinkron dengan tampilan Rapor kelas ini.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsKkmModalOpen(false)}
-                className="p-2 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl text-slate-400 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-5 max-h-[60vh] overflow-y-auto space-y-3">
-              <div className="p-3 bg-indigo-50/80 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/80 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div>
-                  <p className="text-xs font-bold text-indigo-900 dark:text-indigo-200">Terapkan KKM Seragam</p>
-                  <p className="text-[11px] text-indigo-600 dark:text-indigo-400">
-                    Untuk seluruh mapel {selectedClass}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="number"
-                    min={50}
-                    max={100}
-                    defaultValue={classKkmGlobal || schoolSettings?.kkmGlobal || 75}
-                    id="quickKkmInput"
-                    className="w-16 px-2 py-1.5 text-center text-xs font-bold bg-white dark:bg-slate-800 border border-indigo-200 dark:border-indigo-700 rounded-xl text-indigo-700 dark:text-indigo-300 outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const inputEl = document.getElementById('quickKkmInput') as HTMLInputElement;
-                      const val = Number(inputEl?.value) || 75;
-                      const updated: Record<string, number> = {};
-                      subjects.forEach((s) => {
-                        updated[s] = val;
-                      });
-                      setKkmMap(updated);
-                    }}
-                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold cursor-pointer shrink-0"
-                  >
-                    Terapkan
-                  </button>
-                </div>
-              </div>
-
-              {subjects.map((subj) => {
-                const val = kkmMap[subj] !== undefined ? kkmMap[subj] : Number(schoolSettings?.kkmGlobal) || 75;
-                return (
-                  <div
-                    key={subj}
-                    className="flex items-center justify-between p-3 bg-slate-50 dark:bg-slate-800/60 rounded-2xl border border-slate-100 dark:border-slate-800"
-                  >
-                    <p className="text-xs font-bold text-slate-800 dark:text-white">{subj}</p>
-                    <div className="flex items-center gap-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-3 py-1 rounded-xl">
-                      <span className="text-[11px] font-bold text-slate-400">KKM:</span>
-                      <input
-                        type="number"
-                        min={50}
-                        max={100}
-                        value={val}
-                        onChange={(e) => {
-                          const num = Number(e.target.value);
-                          setKkmMap((prev) => ({ ...prev, [subj]: num }));
-                        }}
-                        className="w-12 text-center text-xs font-bold text-indigo-600 dark:text-indigo-400 outline-none bg-transparent"
-                      />
+                      {confirmDeleteSubj === subj ? (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={savingSubject}
+                            onClick={() => handleRemoveSubjectInModal(subj)}
+                            className="px-2.5 py-1 bg-red-600 hover:bg-red-700 text-white rounded-lg text-[11px] font-bold cursor-pointer"
+                          >
+                            Hapus
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteSubj(null)}
+                            className="px-2 py-1 bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-[11px] font-semibold cursor-pointer"
+                          >
+                            Batal
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteSubj(subj)}
+                          className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg transition-colors cursor-pointer shrink-0"
+                          title={`Hapus mapel ${subj}`}
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })
+              )}
             </div>
 
             <div className="p-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-end gap-2.5">
               <button
                 type="button"
-                onClick={() => setIsKkmModalOpen(false)}
+                onClick={() => setIsSubjectsModalOpen(false)}
                 className="px-4 py-2 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold cursor-pointer"
               >
                 Tutup
               </button>
-              <button
-                type="button"
-                disabled={savingKkm}
-                onClick={async () => {
-                  setSavingKkm(true);
-                  try {
-                    const inputEl = document.getElementById('quickKkmInput') as HTMLInputElement;
-                    const quickVal = Number(inputEl?.value) || 75;
-                    await setDoc(
-                      doc(db, 'mata_pelajaran', selectedClass),
-                      {
-                        kkmMap,
-                        kkm: kkmMap,
-                        kkmGlobal: quickVal,
-                        updatedAt: new Date().toISOString(),
-                      },
-                      { merge: true }
-                    );
-                    setIsKkmModalOpen(false);
-                    showNotice(`Target KKM ${selectedClass} berhasil disimpan & sinkron ke Rapor!`, 'success');
-                  } catch (err) {
-                    console.error(err);
-                    showNotice('Gagal menyimpan KKM.', 'error');
-                  } finally {
-                    setSavingKkm(false);
-                  }
-                }}
-                className="flex items-center gap-1.5 px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50 cursor-pointer"
-              >
-                <Save className="w-3.5 h-3.5" />
-                <span>{savingKkm ? 'Menyimpan...' : 'Simpan KKM'}</span>
-              </button>
+              {subjects.length > 0 && (
+                <button
+                  type="button"
+                  disabled={savingKkm}
+                  onClick={async () => {
+                    setSavingKkm(true);
+                    try {
+                      const quickVal = Number(uniformKkmInput) || 75;
+                      await setDoc(
+                        doc(db, 'mata_pelajaran', selectedClass),
+                        {
+                          kkmMap,
+                          kkm: kkmMap,
+                          kkmGlobal: quickVal,
+                          updatedAt: new Date().toISOString(),
+                        },
+                        { merge: true }
+                      );
+                      setIsSubjectsModalOpen(false);
+                      showNotice(`Mapel & KKM ${selectedClass} berhasil disimpan & sinkron ke Rapor!`, 'success');
+                    } catch (err) {
+                      console.error(err);
+                      showNotice('Gagal menyimpan KKM.', 'error');
+                    } finally {
+                      setSavingKkm(false);
+                    }
+                  }}
+                  className="flex items-center gap-1.5 px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-sm disabled:opacity-50 cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{savingKkm ? 'Menyimpan...' : 'Simpan KKM'}</span>
+                </button>
+              )}
             </div>
           </div>
         </div>
-      )}
-
-      {/* Modal Tinjau Cepat (backwards-compatible) */}
-      {previewStudent && (
-        <RaporPreviewModal
-          isOpen={Boolean(previewStudent)}
-          onClose={() => setPreviewStudent(null)}
-          student={previewStudent}
-          schoolSettings={schoolSettings}
-          subjects={subjects}
-          gradesData={grades[previewStudent.id || ''] || {}}
-          kkmMap={kkmMap}
-          classKkmGlobal={classKkmGlobal}
-          academicYear={schoolSettings?.tahunAjaran || '2026/2027'}
-          teacherName={userData?.name}
-          isAdmin={isAdmin}
-        />
       )}
     </div>
   );

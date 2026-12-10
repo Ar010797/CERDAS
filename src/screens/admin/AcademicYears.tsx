@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { db } from '../../lib/firebase';
 import {
@@ -6,16 +7,16 @@ import {
   School,
   CheckCircle,
   AlertTriangle,
-  PenTool,
   BookOpen,
   Bell,
   Plus,
   Trash2,
   Smartphone,
-  Info
+  PenTool,
+  ArrowRight,
 } from 'lucide-react';
-import DigitalSignatureUpload from '../../components/DigitalSignatureUpload';
 import { sendTestPushNotification } from '../../lib/pushNotification';
+import { saveSchoolIdentitySettings } from '../../lib/raporService';
 
 const DEFAULT_MAPEL_KKM: Record<string, number> = {
   'Pendidikan Agama dan Budi Pekerti': 75,
@@ -56,13 +57,11 @@ export default function AcademicYears() {
     oneSignalRestKey: ''
   });
 
-  const [activeTtdLevel, setActiveTtdLevel] = useState<'SD' | 'MTS'>('SD');
-
   const [kkmMap, setKkmMap] = useState<Record<string, number>>(DEFAULT_MAPEL_KKM);
   const [newMapelName, setNewMapelName] = useState('');
   const [newMapelKkm, setNewMapelKkm] = useState(75);
 
-  const [activeTab, setActiveTab] = useState<'identitas' | 'ttd' | 'kkm' | 'notif'>('identitas');
+  const [activeTab, setActiveTab] = useState<'identitas' | 'kkm' | 'notif'>('identitas');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testingNotif, setTestingNotif] = useState(false);
@@ -135,6 +134,7 @@ export default function AcademicYears() {
         {
           schoolName: settings.namaSekolah,
           namaSekolah: settings.namaSekolah,
+          alamatSekolah: settings.alamatSekolah,
           kepalaSekolah: settings.namaKepalaSekolahSD || settings.namaKepalaSekolah,
           nipKepalaSekolah: settings.nipKepalaSekolahSD || settings.nipKepalaSekolah,
           namaKepalaSekolahSD: settings.namaKepalaSekolahSD,
@@ -150,129 +150,18 @@ export default function AcademicYears() {
         },
         { merge: true }
       );
+      await saveSchoolIdentitySettings({
+        namaSekolah: settings.namaSekolah,
+        alamatSekolah: settings.alamatSekolah,
+        actorName: 'Admin'
+      });
 
-      showToast('Pengaturan Sekolah, Kepala SD & MTs berhasil disimpan!', 'success');
+      showToast('Pengaturan Sekolah, Alamat Rapor, Kepala SD & MTs berhasil disimpan!', 'success');
     } catch (error: any) {
       console.error(error);
       showToast('Gagal menyimpan pengaturan: ' + (error.message || 'Kesalahan sistem'), 'error');
     } finally {
       setSaving(false);
-    }
-  };
-
-  // Simpan tanda tangan digital khusus per jenjang (SD / MTs)
-  const handleSaveSignatureForLevel = async (level: 'SD' | 'MTS', sigBase64: string | null) => {
-    try {
-      if (level === 'MTS') {
-        const updated = { ...settings, tandaTanganKepalaSekolahMTS: sigBase64 || '' };
-        setSettings(updated);
-        await setDoc(
-          doc(db, 'pengaturan_sekolah', 'utama'),
-          { tandaTanganKepalaSekolahMTS: sigBase64 || '' },
-          { merge: true }
-        );
-        await setDoc(
-          doc(db, 'settings', 'school'),
-          { tandaTanganKepalaSekolahMTS: sigBase64 || '' },
-          { merge: true }
-        );
-        showToast(
-          sigBase64
-            ? 'Tanda tangan digital Kepala Madrasah MTs berhasil disimpan!'
-            : 'Tanda tangan MTs dihapus.',
-          'success'
-        );
-      } else {
-        const updated = {
-          ...settings,
-          tandaTanganKepalaSekolahSD: sigBase64 || '',
-          tandaTanganKepalaSekolah: sigBase64 || settings.tandaTanganKepalaSekolah || ''
-        };
-        setSettings(updated);
-        await setDoc(
-          doc(db, 'pengaturan_sekolah', 'utama'),
-          {
-            tandaTanganKepalaSekolahSD: sigBase64 || '',
-            tandaTanganKepalaSekolah: sigBase64 || ''
-          },
-          { merge: true }
-        );
-        await setDoc(
-          doc(db, 'settings', 'school'),
-          {
-            tandaTanganKepalaSekolahSD: sigBase64 || '',
-            tandaTanganKepalaSekolah: sigBase64 || ''
-          },
-          { merge: true }
-        );
-        showToast(
-          sigBase64
-            ? 'Tanda tangan digital Kepala Sekolah SD berhasil disimpan!'
-            : 'Tanda tangan SD dihapus.',
-          'success'
-        );
-      }
-    } catch (err: any) {
-      console.error(err);
-      showToast('Gagal menyimpan tanda tangan digital: ' + err.message, 'error');
-    }
-  };
-
-  // Simpan stempel sekolah khusus per jenjang (SD / MTs)
-  const handleSaveStampForLevel = async (level: 'SD' | 'MTS', stampBase64: string | null) => {
-    try {
-      if (level === 'MTS') {
-        const updated = { ...settings, stempelSekolahMTS: stampBase64 || '' };
-        setSettings(updated);
-        await setDoc(
-          doc(db, 'pengaturan_sekolah', 'utama'),
-          { stempelSekolahMTS: stampBase64 || '' },
-          { merge: true }
-        );
-        await setDoc(
-          doc(db, 'settings', 'school'),
-          { stempelSekolahMTS: stampBase64 || '' },
-          { merge: true }
-        );
-        showToast(
-          stampBase64
-            ? 'Stempel resmi MTs berhasil disimpan!'
-            : 'Stempel resmi MTs dihapus.',
-          'success'
-        );
-      } else {
-        const updated = {
-          ...settings,
-          stempelSekolahSD: stampBase64 || '',
-          stempelSekolah: stampBase64 || settings.stempelSekolah || ''
-        };
-        setSettings(updated);
-        await setDoc(
-          doc(db, 'pengaturan_sekolah', 'utama'),
-          {
-            stempelSekolahSD: stampBase64 || '',
-            stempelSekolah: stampBase64 || ''
-          },
-          { merge: true }
-        );
-        await setDoc(
-          doc(db, 'settings', 'school'),
-          {
-            stempelSekolahSD: stampBase64 || '',
-            stempelSekolah: stampBase64 || ''
-          },
-          { merge: true }
-        );
-        showToast(
-          stampBase64
-            ? 'Stempel resmi SD berhasil disimpan!'
-            : 'Stempel resmi SD dihapus.',
-          'success'
-        );
-      }
-    } catch (err: any) {
-      console.error(err);
-      showToast('Gagal menyimpan stempel resmi: ' + err.message, 'error');
     }
   };
 
@@ -367,22 +256,7 @@ export default function AcademicYears() {
           }`}
         >
           <School className="w-4 h-4" />
-          <span>1. Identitas & Kop Surat</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('ttd')}
-          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer ${
-            activeTab === 'ttd'
-              ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-sm'
-              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-          }`}
-        >
-          <PenTool className="w-4 h-4" />
-          <span>2. Tanda Tangan & Stempel Otomatis</span>
-          {settings.tandaTanganKepalaSekolah && (
-            <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-          )}
+          <span>1. Identitas &amp; Pejabat Sekolah</span>
         </button>
 
         <button
@@ -394,7 +268,7 @@ export default function AcademicYears() {
           }`}
         >
           <BookOpen className="w-4 h-4" />
-          <span>3. KKM per Mata Pelajaran</span>
+          <span>2. KKM Standar Sekolah</span>
         </button>
 
         <button
@@ -406,7 +280,7 @@ export default function AcademicYears() {
           }`}
         >
           <Bell className="w-4 h-4" />
-          <span>4. Notifikasi Mengambang Layar HP</span>
+          <span>3. Notifikasi Layar HP</span>
         </button>
       </div>
 
@@ -618,6 +492,25 @@ export default function AcademicYears() {
               </div>
             </div>
 
+            <div className="p-4 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 text-xs text-indigo-900 dark:text-indigo-200">
+                <PenTool className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold">Unggah Tanda Tangan &amp; Stempel Resmi Sekolah</p>
+                  <p className="text-indigo-700/80 dark:text-indigo-300/80">
+                    TTD Kepala Sekolah SD/MTs, TTD Wali Kelas, dan Stempel Resmi kini dipusatkan di menu Rapor &rarr; Tanda Tangan.
+                  </p>
+                </div>
+              </div>
+              <Link
+                to="/admin/rapor/tanda-tangan"
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shrink-0 self-start sm:self-auto"
+              >
+                <span>Kelola TTD &amp; Stempel</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </Link>
+            </div>
+
             <div className="pt-4 flex justify-end">
               <button
                 type="submit"
@@ -633,103 +526,6 @@ export default function AcademicYears() {
               </button>
             </div>
           </form>
-        </div>
-      )}
-
-      {/* TAB 2: TANDA TANGAN DIGITAL & STEMPEL RESMI */}
-      {activeTab === 'ttd' && (
-        <div className="space-y-6">
-          <div className="bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900/50 rounded-2xl p-4 text-xs text-indigo-900 dark:text-indigo-200 flex items-start gap-3">
-            <span className="text-xl">✍️</span>
-            <div>
-              <p className="font-bold mb-0.5">Pembubuhan Otomatis Berfungsi Penuh Sesuai Jenjang</p>
-              <p>
-                Tanda tangan digital dan stempel resmi yang disimpan di sini otomatis dibubuhkan pada dokumen administrasi: <b>Rapor Siswa, Rekap Presensi Bulanan, Modul Ajar/RPP, dan Dokumen Resmi PDF</b> sesuai jenjang kelas masing-masing (SD vs MTs).
-              </p>
-            </div>
-          </div>
-
-          {/* Switcher SD vs MTs */}
-          <div className="flex items-center gap-3 p-1.5 bg-slate-100 dark:bg-slate-800 rounded-2xl max-w-md">
-            <button
-              type="button"
-              onClick={() => setActiveTtdLevel('SD')}
-              className={`flex-1 py-2 px-3 rounded-xl text-xs font-bold transition-all text-center cursor-pointer ${
-                activeTtdLevel === 'SD'
-                  ? 'bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-400 shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-              }`}
-            >
-              🏫 Kepala Sekolah SD (Kelas 1–6)
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTtdLevel('MTS')}
-              className={`flex-1 py-2 px-3 rounded-xl text-xs font-bold transition-all text-center cursor-pointer ${
-                activeTtdLevel === 'MTS'
-                  ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-              }`}
-            >
-              🕌 Kepala Madrasah MTs (Kelas 7–9)
-            </button>
-          </div>
-
-          {activeTtdLevel === 'SD' ? (
-            <div className="space-y-4">
-              <div className="flex items-center justify-between px-1">
-                <div>
-                  <h3 className="text-sm font-bold text-slate-800 dark:text-white">
-                    Tanda Tangan & Stempel: Kepala Sekolah SD (Kelas 1 - 6)
-                  </h3>
-                  <p className="text-xs text-slate-500">
-                    Pejabat: <span className="font-semibold text-slate-700 dark:text-slate-300">{settings.namaKepalaSekolahSD || settings.namaKepalaSekolah || 'Belum diisi'}</span>
-                  </p>
-                </div>
-                {(settings.tandaTanganKepalaSekolahSD || settings.tandaTanganKepalaSekolah) && (
-                  <span className="text-xs font-bold text-emerald-600 bg-emerald-50 dark:bg-emerald-950/60 px-3 py-1 rounded-full border border-emerald-200 dark:border-emerald-800">
-                    ✓ TTD SD Aktif
-                  </span>
-                )}
-              </div>
-              <DigitalSignatureUpload
-                signatureUrl={settings.tandaTanganKepalaSekolahSD || settings.tandaTanganKepalaSekolah}
-                stampUrl={settings.stempelSekolahSD || settings.stempelSekolah}
-                principalName={settings.namaKepalaSekolahSD || settings.namaKepalaSekolah || 'Kepala Sekolah SD'}
-                principalNip={settings.nipKepalaSekolahSD || settings.nipKepalaSekolah || '-'}
-                schoolName={`${settings.namaSekolah || 'Satuan Pendidikan'} (SD)`}
-                onSaveSignature={(sig) => handleSaveSignatureForLevel('SD', sig)}
-                onSaveStamp={(stamp) => handleSaveStampForLevel('SD', stamp)}
-              />
-            </div>
-          ) : (
-            <div className="space-y-4">
-              <div className="flex items-center justify-between px-1">
-                <div>
-                  <h3 className="text-sm font-bold text-slate-800 dark:text-white">
-                    Tanda Tangan & Stempel: Kepala Madrasah MTs (Kelas 7 - 9)
-                  </h3>
-                  <p className="text-xs text-slate-500">
-                    Pejabat: <span className="font-semibold text-slate-700 dark:text-slate-300">{settings.namaKepalaSekolahMTS || 'Belum diisi'}</span>
-                  </p>
-                </div>
-                {settings.tandaTanganKepalaSekolahMTS && (
-                  <span className="text-xs font-bold text-blue-600 bg-blue-50 dark:bg-blue-950/60 px-3 py-1 rounded-full border border-blue-200 dark:border-blue-800">
-                    ✓ TTD MTs Aktif
-                  </span>
-                )}
-              </div>
-              <DigitalSignatureUpload
-                signatureUrl={settings.tandaTanganKepalaSekolahMTS}
-                stampUrl={settings.stempelSekolahMTS || settings.stempelSekolah}
-                principalName={settings.namaKepalaSekolahMTS || 'Kepala Madrasah MTs'}
-                principalNip={settings.nipKepalaSekolahMTS || '-'}
-                schoolName={`${settings.namaSekolah || 'Satuan Pendidikan'} (MTs)`}
-                onSaveSignature={(sig) => handleSaveSignatureForLevel('MTS', sig)}
-                onSaveStamp={(stamp) => handleSaveStampForLevel('MTS', stamp)}
-              />
-            </div>
-          )}
         </div>
       )}
 

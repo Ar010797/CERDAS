@@ -550,8 +550,8 @@ export function regularizeColumnRowBboxes<
     const colMedXmin = medianOf(col.map((it) => it.bbox.xmin));
     const colMedXmax = medianOf(col.map((it) => it.bbox.xmax));
     const colMedH = medianOf(col.map((it) => it.bbox.ymax - it.bbox.ymin));
-    // Clamp row box height tightly around the vertical pitch so adjacent rows never bleed into the crop
-    const targetH = Math.max(6, Math.min(colMedH, slope * 1.06));
+    // Clamp row box height strictly inside its single row pitch so adjacent rows (e.g. No. 1/2, 9/10, 29/30) never bleed into the crop
+    const targetH = Math.max(6, Math.min(colMedH * 0.98, slope * 0.96));
     const halfH = targetH / 2;
 
     // Also compute slight column slant (dx / dNumber) for mildly tilted camera photos
@@ -1330,9 +1330,10 @@ Periksa apakah area jawaban nomor ${sheetFirstNum} s.d. ${sheetLastNum} dapat di
 - Jika 'isPhotoAcceptable' = false, kembalikan 'items': [].`
 }
 
-TAHAP 2 — PEMBACAAN NOMOR SOAL TERCETAK (ANTI-GESER):
+TAHAP 2 — PEMBACAAN NOMOR SOAL TERCETAK (ANTI-GESER, PERHATIAN KHUSUS KOLOM PERTAMA NO. 1–10):
 - Identifikasi terlebih dahulu jumlah kolom soal pada lembar ('layoutColumns': 1, 2, 3, 4, dst., misalnya 1 kolom 1–20, 2 kolom 1–10 & 11–20, atau 4 kolom 1–10, 11–20, 21–30, 31–40).
 - WAJIB membaca ANGKA NOMOR YANG BENAR-BENAR TERCETAK pada setiap baris soal sebelum melihat pilihan A–E!
+- Periksa baris pada kolom paling kiri (terutama No. 1 s.d. 10) baris demi baris sesuai garis pembatas horizontal tabel. Jangan menggabungkan baris judul header ("No | A | B | C | D") dengan No. 1, jangan menggeser tanda X ke baris di atas/bawahnya, dan jangan menganggap garis tepi kotak sebagai tanda silang atau GANDA.
 - JANGAN membaca tanda dari atas ke bawah secara membabi-buta tanpa mengecek angka nomornya — jangan sampai No. 5 bergeser menjadi No. 6 atau tertukar kolom.
 - Isi 'printedNumber' dengan angka tercetak pada baris tersebut (mis. "5"). Jika angka nomor tidak terbaca/terpotong/hilang, isi "?" dan set 'needsVerification': true. Jangan mengarang nomor!
 
@@ -1351,7 +1352,7 @@ Sistem WAJIB mengenali tanda silang (X) sebagai penanda utama (bukan mengandalka
    - 'empty': Tidak ada tanda jawaban pada semua opsi A–E ('activeMarks': [], 'cancelledMarks': []) -> 'detectedAnswer': "KOSONG", 'needsVerification': false.
 3. Isi 'markType': "X" (silang), "O" (lingkaran), "mixed", "none" (kosong), atau "unclear".
 4. Isi 'confidence': "high" / "medium" / "low" dan 'confidencePercent': integer 0–99 (jujur sesuai kejelasan bukti; jangan mengklaim 100%).
-5. Isi 'bbox': { ymin, xmin, ymax, xmax } (integer 0–1000) secara KETAT & PRESISI melingkupi HANYA SATU baris soal tersebut (dari garis batas atas baris hingga garis batas bawah baris itu saja, mencakup angka nomor tercetak di kiri sampai opsi terakhir di kanan — JANGAN menggeser ke baris sebelum/sesudahnya).
+5. Isi 'bbox': { ymin, xmin, ymax, xmax } (integer 0–1000) secara KETAT & PRESISI melingkupi HANYA SATU baris soal tersebut (tepat di antara garis atas baris dan garis bawah baris itu saja, mencakup angka nomor tercetak di kiri sampai kotak opsi terakhir di kanan — DILARANG melebar ke baris atas atau baris bawahnya).
 6. Jaga 'rawMarksObserved' SANGAT SINGKAT (maks 6 kata, mis. "X tipis di B", "X di A dicoret =, X di B", "2 X aktif A&C", "kosong", "noda di A, X di D").
 7. Untuk soal Uraian/Isian: transkripsikan jawaban tulisan tangan siswa apa adanya (atau 'KOSONG'/'TIDAK_JELAS'), isi 'earnedPoints' & 'isCorrect'.
 8. Wajib kembalikan TEPAT ${normalizedKey.length} item (tidak boleh terlewat atau ganda) untuk nomor: ${normalizedKey.map((k) => k.number).join(", ")}.`;

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { doc, onSnapshot, updateDoc, collection, query, where } from 'firebase/firestore';
 import { db } from '../../lib/firebase';
 import { useAuth } from '../../contexts/AuthContext';
@@ -31,11 +32,11 @@ import { format } from 'date-fns';
 import { id } from 'date-fns/locale';
 import { formatTugasDisplay } from '../../lib/gradeSync';
 import { triggerFloatingNotification } from '../../components/FloatingNotificationCenter';
-import RaporPreviewModal from '../../components/RaporPreviewModal';
 
 export default function WaliMuridDashboard() {
   const { userData } = useAuth();
-  const [isRaporPreviewOpen, setIsRaporPreviewOpen] = useState(false);
+  const navigate = useNavigate();
+  const [profileToast, setProfileToast] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const [activeTab, setActiveTab] = useState<'rapor' | 'keuangan' | 'jadwal'>('rapor');
   
   // Real-time data
@@ -265,10 +266,12 @@ export default function WaliMuridDashboard() {
         parentPhone: formData.parentPhone.trim()
       });
       setIsModalOpen(false);
-      alert('Data biodata ananda berhasil diperbarui!');
+      setProfileToast({ text: 'Data biodata ananda berhasil diperbarui!', type: 'success' });
+      setTimeout(() => setProfileToast(null), 4000);
     } catch (err: any) {
       console.error(err);
-      alert('Gagal memperbarui profil: ' + (err.message || ''));
+      setProfileToast({ text: 'Gagal memperbarui profil: ' + (err.message || ''), type: 'error' });
+      setTimeout(() => setProfileToast(null), 4000);
     } finally {
       setSaving(false);
     }
@@ -445,15 +448,27 @@ export default function WaliMuridDashboard() {
             </button>
 
             <button
-              onClick={() => setIsRaporPreviewOpen(true)}
+              onClick={() => navigate('/walimurid/rapor')}
               className="bg-white hover:bg-yellow-200 text-slate-900 px-4 py-2 rounded-xl transition-all font-black text-xs flex items-center justify-center gap-1.5 shadow-md active:scale-95 cursor-pointer"
             >
               <FileDown className="w-3.5 h-3.5 text-indigo-700" />
-              <span>Cetak Rapor</span>
+              <span>Rapor Resmi PDF</span>
             </button>
           </div>
         </div>
       </div>
+
+      {profileToast && (
+        <div
+          className={`px-4 py-3 rounded-2xl text-xs font-bold border ${
+            profileToast.type === 'success'
+              ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 border-emerald-200 dark:border-emerald-800'
+              : 'bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 border-rose-200 dark:border-rose-800'
+          }`}
+        >
+          {profileToast.text}
+        </div>
+      )}
 
       {/* 2. 4 Kartu Metrik Ringkas & Interaktif */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
@@ -639,11 +654,11 @@ export default function WaliMuridDashboard() {
             </div>
 
             <button
-              onClick={() => setIsRaporPreviewOpen(true)}
+              onClick={() => navigate('/walimurid/rapor')}
               className="flex items-center space-x-2 bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-xl transition-all font-bold text-xs shadow-md shadow-indigo-600/20 active:scale-95 cursor-pointer"
             >
               <FileDown className="w-3.5 h-3.5" />
-              <span>Unduh Rapor PDF</span>
+              <span>Buka Rapor Resmi PDF</span>
             </button>
           </div>
 
@@ -1006,28 +1021,6 @@ export default function WaliMuridDashboard() {
             </form>
           </div>
         </div>
-      )}
-
-      {/* Modal Tinjau & Cetak Rapor Lengkap */}
-      {isRaporPreviewOpen && (
-        <RaporPreviewModal
-          isOpen={isRaporPreviewOpen}
-          onClose={() => setIsRaporPreviewOpen(false)}
-          student={{
-            id: studentData?.id || userData?.uid,
-            name: studentData?.name || userData?.username || 'Santri',
-            nisn: studentData?.nisn || '-',
-            absen_number: studentData?.absen_number || '-',
-            classId: studentData?.classId || 'Kelas 1'
-          }}
-          schoolSettings={schoolSettings}
-          subjects={subjects}
-          gradesData={grades}
-          kkmMap={kkmMap}
-          classKkmGlobal={classKkmGlobal}
-          academicYear={schoolSettings?.tahunAjaran || '2026/2027'}
-          isAdmin={false}
-        />
       )}
     </div>
   );

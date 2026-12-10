@@ -39,13 +39,20 @@ import {
   extractReadableErrorMessage,
   formatHostingErrorPayload
 } from '../../lib/offlineGraderUtils';
-import { runLocalGridPhotoGrading } from '../../lib/localGridGrader';
+import { runLocalGridPhotoGrading, validateItemsZoomConsistencyFromDataUrl } from '../../lib/localGridGrader';
+import {
+  prepareSinglePassMappedSheet,
+  PreparedMappedSheet,
+  NormalizedMcqBounds,
+  evaluateCameraFrameQuality
+} from '../../lib/sheetPerspective';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
   Camera,
   Upload,
   RotateCw,
+  RotateCcw,
   RefreshCw,
   CheckCircle2,
   XCircle,
@@ -61,6 +68,8 @@ import {
   ArrowRight,
   KeyRound,
   ZoomIn,
+  ZoomOut,
+  Crop,
   X,
   ClipboardCheck,
   ShieldCheck,
@@ -127,6 +136,9 @@ interface GradedItem {
   number: number;
   printedNumber?: number | null;
   numberMismatch?: boolean;
+  printedNumberConfirmed?: boolean;
+  zoomValidated?: boolean;
+  bboxLocked?: boolean;
   type: 'multiple_choice' | 'essay';
   correctAnswer: string;
   maxPoints: number;
@@ -702,14 +714,14 @@ async function cropEvidenceThumbnails(
         const rowW = Math.max(20, item.bbox.xmax - item.bbox.xmin);
         const rowH = Math.max(6, item.bbox.ymax - item.bbox.ymin);
 
-        // Proportional tight vertical padding so adjacent rows (e.g. No. 30 under No. 29) do NOT take over the crop!
+        // Tight proportional padding on rectified image so adjacent rows (No. 1/2, 9/10, 29/30) never appear inside this crop
         const padY =
           item.type === 'essay'
-            ? Math.min(18, Math.max(4, Math.round(rowH * 0.18)))
-            : Math.min(7, Math.max(2, Math.round(rowH * 0.14)));
-        // Slightly more padding on the left so the printed question number is ALWAYS clearly visible
-        const padLeft = Math.min(28, Math.max(10, Math.round(rowW * 0.08)));
-        const padRight = Math.min(18, Math.max(6, Math.round(rowW * 0.05)));
+            ? Math.min(18, Math.max(4, Math.round(rowH * 0.16)))
+            : Math.min(4, Math.max(1, Math.round(rowH * 0.06)));
+        // Clean left margin keeps printed question number fully visible; right margin covers A-D/E box cleanly
+        const padLeft = Math.min(20, Math.max(6, Math.round(rowW * 0.045)));
+        const padRight = Math.min(14, Math.max(4, Math.round(rowW * 0.035)));
 
         const ymin = Math.max(0, item.bbox.ymin - padY);
         const xmin = Math.max(0, item.bbox.xmin - padLeft);
@@ -721,7 +733,7 @@ async function cropEvidenceThumbnails(
         const sw = Math.min(iw - sx, Math.max(36, Math.ceil(((xmax - xmin) / 1000) * iw)));
         const sh = Math.min(ih - sy, Math.max(18, Math.ceil(((ymax - ymin) / 1000) * ih)));
 
-        const targetMaxW = 320;
+        const targetMaxW = 640;
         const scale = sw > targetMaxW ? targetMaxW / sw : 1;
         canvas.width = Math.max(36, Math.round(sw * scale));
         canvas.height = Math.max(18, Math.round(sh * scale));
@@ -731,7 +743,7 @@ async function cropEvidenceThumbnails(
         ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
 
         try {
-          const cropUrl = canvas.toDataURL('image/jpeg', 0.78);
+          const cropUrl = canvas.toDataURL('image/jpeg', 0.86);
           return { ...item, evidenceCropUrl: cropUrl };
         } catch {
           return item;
@@ -825,14 +837,35 @@ export default function OfflineGrader() {
   const lastLoadedKeyContextRef = useRef<string>('');
   const keyDirtyRef = useRef<boolean>(false);
 
-  // Step 3: Unggah & Pemeriksaan Foto
+  // Step 3: Unggah, Panduan Kamera & Pemetaan Tabel PG
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string>('');
+  const [rawOriginalPhotoUrl, setRawOriginalPhotoUrl] = useState<string>('');
   const [orientedPhotoDataUrl, setOrientedPhotoDataUrl] = useState<string>('');
   const [rotationDeg, setRotationDeg] = useState<number>(0);
   const [enhanceForAi, setEnhanceForAi] = useState<boolean>(true);
   const [lastImageEnhanced, setLastImageEnhanced] = useState<boolean>(false);
   const [photoRejection, setPhotoRejection] = useState<PhotoRejection | null>(null);
+  const [mappedSheet, setMappedSheet] = useState<PreparedMappedSheet | null>(null);
+  const [isPreparingSheet, setIsPreparingSheet] = useState<boolean>(false);
+  const [previewTab, setPreviewTab] = useState<'rectified' | 'original'>('rectified');
+  const [showCropAdjuster, setShowCropAdjuster] = useState<boolean>(false);
+  const [customCropBounds, setCustomCropBounds] = useState<NormalizedMcqBounds | null>(null);
+
+  // Guided Camera Modal State
+  const [cameraModalOpen, setCameraModalOpen] = useState<boolean>(false);
+  const [cameraStreamReady, setCameraStreamReady] = useState<boolean>(false);
+  const [cameraError, setCameraError] = useState<string>('');
+  const [capturedSnapshotFile, setCapturedSnapshotFile] = useState<File | null>(null);
+  const [capturedSnapshotUrl, setCapturedSnapshotUrl] = useState<string>('');
+  const [cameraQuality, setCameraQuality] = useState<{
+    avgLuma: number;
+    blurVariance: number;
+    isTooDark: boolean;
+    isBlurry: boolean;
+    isClipped: boolean;
+    statusLabel: string;
+  } | null>(null);
 
   // Step 4: Hasil Koreksi, Bukti Potongan Foto & Verifikasi
   const [isGrading, setIsGrading] = useState<boolean>(false);
@@ -857,17 +890,36 @@ export default function OfflineGrader() {
 
   // History & Modals
   const [historyRecords, setHistoryRecords] = useState<OfflineHistoryRecord[]>([]);
-  const [zoomImage, setZoomImage] = useState<{
+  const [zoomImage, setZoomImageState] = useState<{
     url: string;
     title: string;
     rotatedDeg?: number;
     itemNumber?: number;
   } | null>(null);
+  const [zoomScale, setZoomScale] = useState<number>(1);
+  const setZoomImage = (
+    next:
+      | { url: string; title: string; rotatedDeg?: number; itemNumber?: number }
+      | null
+      | ((
+          prev: { url: string; title: string; rotatedDeg?: number; itemNumber?: number } | null
+        ) => { url: string; title: string; rotatedDeg?: number; itemNumber?: number } | null)
+  ) => {
+    if (typeof next === 'function') {
+      setZoomImageState(next);
+    } else {
+      setZoomScale(1);
+      setZoomImageState(next);
+    }
+  };
   const [detailModalRecord, setDetailModalRecord] = useState<OfflineHistoryRecord | null>(null);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+  const mappingReqIdRef = useRef<number>(0);
   const resultsSectionRef = useRef<HTMLDivElement | null>(null);
   const activeRunIdRef = useRef<number>(0);
   const aiImageCacheRef = useRef<{
@@ -1431,20 +1483,41 @@ export default function OfflineGrader() {
     }
   };
 
-  // Image handling
-  const handleFileChosen = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const hasEssaysInKey = useMemo(
+    () => answerKey.some((k) => k.type === 'essay'),
+    [answerKey]
+  );
+  const hasKeyEInKey = useMemo(
+    () =>
+      answerKey.some(
+        (k) =>
+          k.type === 'multiple_choice' &&
+          String(k.correctAnswer || '').trim().toUpperCase().startsWith('E')
+      ),
+    [answerKey]
+  );
+
+  // Image handling & single-pass pre-grading mapping
+  const applySelectedPhotoFile = (file: File) => {
     if (!isReadyToUpload) {
-      showToast('Lengkapi identitas penilaian dan kunci jawaban terlebih dahulu sebelum mengunggah foto.', 'error');
-      e.target.value = '';
+      showToast(
+        'Lengkapi identitas penilaian dan kunci jawaban terlebih dahulu sebelum mengunggah foto.',
+        'error'
+      );
       return;
     }
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     activeRunIdRef.current += 1;
+    mappingReqIdRef.current += 1;
+    aiImageCacheRef.current = null;
     setSelectedFile(file);
     setPreviewUrl(URL.createObjectURL(file));
+    setRawOriginalPhotoUrl('');
     setOrientedPhotoDataUrl('');
+    setMappedSheet(null);
+    setCustomCropBounds(null);
+    setShowCropAdjuster(false);
+    setPreviewTab('rectified');
     setLastImageEnhanced(false);
     setRotationDeg(0);
     setGradingResult(null);
@@ -1462,7 +1535,252 @@ export default function OfflineGrader() {
     setLocalScanBanner('');
     setTeacherApprovedFinal(false);
     setGradeJustSavedForStudent('');
+  };
+
+  const handleFileChosen = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    applySelectedPhotoFile(file);
     e.target.value = '';
+  };
+
+  // Single-pass pre-grading perspective detection & table mapping whenever photo/rotation changes
+  useEffect(() => {
+    if (!selectedFile) {
+      setMappedSheet(null);
+      setIsPreparingSheet(false);
+      return;
+    }
+    const isPdf =
+      selectedFile.type === 'application/pdf' ||
+      selectedFile.name.toLowerCase().endsWith('.pdf');
+    if (isPdf) {
+      setMappedSheet(null);
+      setIsPreparingSheet(false);
+      return;
+    }
+
+    const reqId = ++mappingReqIdRef.current;
+    const cacheKey = `${selectedFile.name}_${selectedFile.size}_${selectedFile.lastModified}_${rotationDeg}_${enhanceForAi}`;
+    setIsPreparingSheet(true);
+
+    prepareSinglePassMappedSheet({
+      loadImage: () => loadFileToImageElement(selectedFile),
+      cacheKey,
+      fileName: selectedFile.name || 'lembar_jawaban.jpg',
+      rotationDeg,
+      hasEssays: hasEssaysInKey,
+      hasKeyE: hasKeyEInKey,
+      enableGentleEnhance: enhanceForAi,
+      inWebView: isMedianOrAndroidWebView(),
+      customBounds: customCropBounds
+    })
+      .then((sheet) => {
+        if (reqId !== mappingReqIdRef.current) return;
+        setMappedSheet(sheet);
+        setRawOriginalPhotoUrl(sheet.orientedOriginalDataUrl);
+        setOrientedPhotoDataUrl(sheet.activeGradingDataUrl);
+        setLastImageEnhanced(sheet.enhanced);
+        aiImageCacheRef.current = {
+          cacheKey: `${sheet.cacheKey}_${sheet.hasEssays ? 'ess' : 'mcq'}_${JSON.stringify(sheet.appliedBounds)}`,
+          originalBlob: sheet.activeGradingBlob,
+          originalDataUrl: sheet.activeGradingDataUrl,
+          aiBlob: sheet.enhancedAiBlob,
+          aiDataUrl: sheet.enhancedAiDataUrl,
+          enhanced: sheet.enhanced,
+          mimeType: 'image/jpeg',
+          fileName: sheet.fileName,
+          width: sheet.activeWidth,
+          height: sheet.activeHeight,
+          avgLuma: sheet.quality.avgLuma
+        };
+      })
+      .catch((err) => {
+        if (reqId !== mappingReqIdRef.current) return;
+        console.warn('[OfflineGrader] Pre-grading perspective mapping fallback:', err);
+      })
+      .finally(() => {
+        if (reqId === mappingReqIdRef.current) {
+          setIsPreparingSheet(false);
+        }
+      });
+  }, [selectedFile, rotationDeg, enhanceForAi, hasEssaysInKey, hasKeyEInKey]);
+
+  const handleUpdateCropBounds = async (nextBounds: NormalizedMcqBounds) => {
+    setCustomCropBounds(nextBounds);
+    if (!mappedSheet) return;
+    const reqId = ++mappingReqIdRef.current;
+    try {
+      const updated = await mappedSheet.reapplyBounds(nextBounds, hasEssaysInKey);
+      if (reqId !== mappingReqIdRef.current) return;
+      setMappedSheet(updated);
+      setOrientedPhotoDataUrl(updated.activeGradingDataUrl);
+      aiImageCacheRef.current = {
+        cacheKey: `${updated.cacheKey}_${updated.hasEssays ? 'ess' : 'mcq'}_${JSON.stringify(updated.appliedBounds)}`,
+        originalBlob: updated.activeGradingBlob,
+        originalDataUrl: updated.activeGradingDataUrl,
+        aiBlob: updated.enhancedAiBlob,
+        aiDataUrl: updated.enhancedAiDataUrl,
+        enhanced: updated.enhanced,
+        mimeType: 'image/jpeg',
+        fileName: updated.fileName,
+        width: updated.activeWidth,
+        height: updated.activeHeight,
+        avgLuma: updated.quality.avgLuma
+      };
+    } catch {
+      // ignore re-crop glitch
+    }
+  };
+
+  // Guided Camera Stream lifecycle & real-time quality hints
+  const stopCameraStream = () => {
+    if (cameraStreamRef.current) {
+      cameraStreamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      });
+      cameraStreamRef.current = null;
+    }
+    setCameraStreamReady(false);
+  };
+
+  const closeGuidedCamera = () => {
+    stopCameraStream();
+    if (capturedSnapshotUrl) URL.revokeObjectURL(capturedSnapshotUrl);
+    setCapturedSnapshotFile(null);
+    setCapturedSnapshotUrl('');
+    setCameraQuality(null);
+    setCameraError('');
+    setCameraModalOpen(false);
+  };
+
+  const openGuidedCamera = async () => {
+    if (!isReadyToUpload) {
+      showToast(
+        'Lengkapi identitas penilaian dan kunci jawaban terlebih dahulu sebelum mengambil foto.',
+        'error'
+      );
+      return;
+    }
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      cameraInputRef.current?.click();
+      return;
+    }
+    setCapturedSnapshotFile(null);
+    if (capturedSnapshotUrl) URL.revokeObjectURL(capturedSnapshotUrl);
+    setCapturedSnapshotUrl('');
+    setCameraError('');
+    setCameraQuality(null);
+    setCameraModalOpen(true);
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 }
+        },
+        audio: false
+      });
+      cameraStreamRef.current = stream;
+      if (cameraVideoRef.current) {
+        cameraVideoRef.current.srcObject = stream;
+        await cameraVideoRef.current.play().catch(() => {});
+      }
+      setCameraStreamReady(true);
+    } catch (err: any) {
+      console.warn('[OfflineGrader] Live camera unavailable, falling back to native camera:', err);
+      stopCameraStream();
+      setCameraModalOpen(false);
+      showToast(
+        'Membuka kamera perangkat langsung (izin kamera web tidak tersedia).',
+        'success'
+      );
+      cameraInputRef.current?.click();
+    }
+  };
+
+  useEffect(() => {
+    if (!cameraModalOpen || !cameraStreamReady || capturedSnapshotUrl) return;
+    const vid = cameraVideoRef.current;
+    if (vid && cameraStreamRef.current && vid.srcObject !== cameraStreamRef.current) {
+      vid.srcObject = cameraStreamRef.current;
+      vid.play().catch(() => {});
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 160;
+    canvas.height = 120;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+    const interval = setInterval(() => {
+      const video = cameraVideoRef.current;
+      if (!video || !ctx || video.readyState < 2 || video.videoWidth < 60) return;
+      try {
+        ctx.drawImage(video, 0, 0, 160, 120);
+        const imgData = ctx.getImageData(0, 0, 160, 120);
+        setCameraQuality(evaluateCameraFrameQuality(imgData));
+      } catch {
+        // ignore frame check error
+      }
+    }, 520);
+
+    return () => clearInterval(interval);
+  }, [cameraModalOpen, cameraStreamReady, capturedSnapshotUrl]);
+
+  useEffect(() => {
+    return () => {
+      stopCameraStream();
+    };
+  }, []);
+
+  const snapGuidedPhoto = () => {
+    const video = cameraVideoRef.current;
+    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+      showToast('Kamera belum siap. Tunggu 1 detik lalu coba ambil foto.', 'error');
+      return;
+    }
+    const c = document.createElement('canvas');
+    c.width = video.videoWidth;
+    c.height = video.videoHeight;
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, c.width, c.height);
+    c.toBlob(
+      (blob) => {
+        if (!blob) {
+          showToast('Gagal menangkap gambar dari kamera.', 'error');
+          return;
+        }
+        const file = new File([blob], `lembar_jawaban_${Date.now()}.jpg`, { type: 'image/jpeg' });
+        if (capturedSnapshotUrl) URL.revokeObjectURL(capturedSnapshotUrl);
+        setCapturedSnapshotFile(file);
+        setCapturedSnapshotUrl(URL.createObjectURL(file));
+      },
+      'image/jpeg',
+      0.92
+    );
+  };
+
+  const retakeGuidedPhoto = () => {
+    if (capturedSnapshotUrl) URL.revokeObjectURL(capturedSnapshotUrl);
+    setCapturedSnapshotFile(null);
+    setCapturedSnapshotUrl('');
+  };
+
+  const confirmGuidedPhoto = () => {
+    if (!capturedSnapshotFile) return;
+    const chosen = capturedSnapshotFile;
+    closeGuidedCamera();
+    applySelectedPhotoFile(chosen);
   };
 
   const blobToDataUrl = (blob: Blob): Promise<string> =>
@@ -2293,71 +2611,71 @@ export default function OfflineGrader() {
       };
 
       if (!isPdf) {
-        const cacheKey = `${selectedFile.name}_${selectedFile.size}_${selectedFile.lastModified}_${rotationDeg}_${enhanceForAi}`;
-        if (aiImageCacheRef.current && aiImageCacheRef.current.cacheKey === cacheKey) {
-          const hit = aiImageCacheRef.current;
-          uploadBlob = hit.aiBlob;
-          aiDataUrl = hit.aiDataUrl;
-          originalDataUrl = hit.originalDataUrl;
-          uploadMimeType = hit.mimeType;
-          wasEnhanced = hit.enhanced;
-          setOrientedPhotoDataUrl(originalDataUrl);
-          setLastImageEnhanced(wasEnhanced);
-        } else {
-          try {
-            // Single-pass orientation + instant brightness/size check + optional gentle contrast boost (original photo kept intact!)
-            let prep = await prepareAiImageSinglePass(selectedFile, rotationDeg, enhanceForAi, 1280, 0.84);
-            if (Math.min(prep.width, prep.height) < 240) {
-              setPhotoRejection({
-                qualityStatus: 'blurry',
-                qualityIssues: [`Resolusi foto terlalu kecil (${prep.width}×${prep.height} piksel).`],
-                qualityFeedback: 'Resolusi foto terlalu rendah untuk membaca nomor soal dan tanda silang (X). Ambil foto lebih dekat dan jelas.'
-              });
-              showToast('Foto terlalu kecil/buram. Silakan ambil foto ulang.', 'error');
-              return;
-            }
-            if (prep.avgLuma < 24) {
-              setPhotoRejection({
-                qualityStatus: 'too_dark',
-                qualityIssues: ['Foto hampir gelap total sehingga tanda jawaban tidak terlihat.'],
-                qualityFeedback: 'Pencahayaan terlalu gelap. Foto ulang lembar jawaban di tempat terang tanpa bayangan menutup kertas.'
-              });
-              showToast('Foto terlalu gelap. Silakan foto ulang di tempat lebih terang.', 'error');
-              return;
-            }
-            if (prep.aiBlob.size > 1.25 * 1024 * 1024) {
-              prep = await prepareAiImageSinglePass(selectedFile, rotationDeg, enhanceForAi, 1120, 0.76);
-            }
-            uploadBlob = prep.aiBlob;
-            aiDataUrl = prep.aiDataUrl;
-            originalDataUrl = prep.originalDataUrl;
-            uploadMimeType = 'image/jpeg';
-            wasEnhanced = prep.enhanced;
-            aiImageCacheRef.current = {
-              cacheKey,
-              originalBlob: prep.originalBlob,
-              originalDataUrl: prep.originalDataUrl,
-              aiBlob: prep.aiBlob,
-              aiDataUrl: prep.aiDataUrl,
-              enhanced: prep.enhanced,
-              mimeType: 'image/jpeg',
-              fileName: selectedFile.name || 'lembar_jawaban.jpg',
-              width: prep.width,
-              height: prep.height,
-              avgLuma: prep.avgLuma
-            };
-            setOrientedPhotoDataUrl(originalDataUrl);
-            setLastImageEnhanced(wasEnhanced);
-          } catch (imgErr) {
-            if (rotationDeg !== 0) {
-              throw new Error('Browser tidak dapat memutar format foto ini. Gunakan foto JPG/PNG.');
-            }
-            console.warn('Canvas orient fallback to original file:', imgErr);
-            uploadBlob = selectedFile;
-            aiDataUrl = '';
-            originalDataUrl = '';
-          }
+        const expectedCacheKey = `${selectedFile.name}_${selectedFile.size}_${selectedFile.lastModified}_${rotationDeg}_${enhanceForAi}`;
+        let activeSheet = mappedSheet;
+
+        if (!activeSheet || activeSheet.cacheKey !== expectedCacheKey || activeSheet.hasEssays !== hasEssaysInKey) {
+          activeSheet = await prepareSinglePassMappedSheet({
+            loadImage: () => loadFileToImageElement(selectedFile),
+            cacheKey: expectedCacheKey,
+            fileName: selectedFile.name || 'lembar_jawaban.jpg',
+            rotationDeg,
+            hasEssays: hasEssaysInKey,
+            hasKeyE: hasKeyEInKey,
+            enableGentleEnhance: enhanceForAi,
+            inWebView: isMedianOrAndroidWebView(),
+            customBounds: customCropBounds
+          });
+          if (runId !== activeRunIdRef.current) return;
+          setMappedSheet(activeSheet);
         }
+
+        if (Math.min(activeSheet.activeWidth, activeSheet.activeHeight) < 200) {
+          setPhotoRejection({
+            qualityStatus: 'blurry',
+            qualityIssues: [
+              `Resolusi area foto terlalu kecil (${activeSheet.activeWidth}×${activeSheet.activeHeight} piksel).`
+            ],
+            qualityFeedback:
+              'Resolusi foto terlalu rendah untuk membaca nomor soal dan tanda silang (X). Ambil foto lebih dekat dan jelas.'
+          });
+          showToast('Foto terlalu kecil/buram. Silakan ambil foto ulang.', 'error');
+          return;
+        }
+        if (activeSheet.quality.avgLuma < 24) {
+          setPhotoRejection({
+            qualityStatus: 'too_dark',
+            qualityIssues: ['Foto hampir gelap total sehingga tanda jawaban tidak terlihat.'],
+            qualityFeedback:
+              'Pencahayaan terlalu gelap. Foto ulang lembar jawaban di tempat terang tanpa bayangan menutup kertas.'
+          });
+          showToast('Foto terlalu gelap. Silakan foto ulang di tempat lebih terang.', 'error');
+          return;
+        }
+
+        // Unify coordinate space: both grading (AI or Local CV) AND evidence zoom crops read from `activeGradingDataUrl`!
+        uploadBlob = activeSheet.enhancedAiBlob;
+        aiDataUrl = activeSheet.enhancedAiDataUrl;
+        originalDataUrl = activeSheet.activeGradingDataUrl;
+        uploadMimeType = 'image/jpeg';
+        wasEnhanced = activeSheet.enhanced;
+        setRawOriginalPhotoUrl(activeSheet.orientedOriginalDataUrl);
+        setOrientedPhotoDataUrl(activeSheet.activeGradingDataUrl);
+        setLastImageEnhanced(wasEnhanced);
+
+        aiImageCacheRef.current = {
+          cacheKey: `${activeSheet.cacheKey}_${activeSheet.hasEssays ? 'ess' : 'mcq'}_${JSON.stringify(activeSheet.appliedBounds)}`,
+          originalBlob: activeSheet.activeGradingBlob,
+          originalDataUrl: activeSheet.activeGradingDataUrl,
+          aiBlob: activeSheet.enhancedAiBlob,
+          aiDataUrl: activeSheet.enhancedAiDataUrl,
+          enhanced: activeSheet.enhanced,
+          mimeType: 'image/jpeg',
+          fileName: activeSheet.fileName,
+          width: activeSheet.activeWidth,
+          height: activeSheet.activeHeight,
+          avgLuma: activeSheet.quality.avgLuma
+        };
       }
 
       const sortedKey = [...answerKey].sort((a, b) => a.number - b.number);
@@ -2457,7 +2775,7 @@ export default function OfflineGrader() {
       } catch (batchErr: any) {
         const errCode = typeof batchErr?.code === 'string' ? batchErr.code : '';
         if ((errCode === 'AI_CONFIG' || errCode === 'NOT_FOUND') && !isPdf) {
-          // Automatic zero-API-key client-side CV grid scanner fallback (works offline/Vercel/Median without env vars)
+          // Automatic zero-API-key client-side CV grid scanner fallback on already-rectified coordinates
           setGradingProgress('Memindai tabel lembar jawaban langsung di perangkat...');
           const localOut = await runLocalGridPhotoGrading({
             blob: uploadBlob,
@@ -2468,7 +2786,7 @@ export default function OfflineGrader() {
               correctAnswer: k.correctAnswer,
               points: k.points
             })),
-            rotationDeg
+            rotationDeg: originalDataUrl || aiDataUrl ? 0 : rotationDeg
           });
           if (runId !== activeRunIdRef.current) return;
 
@@ -2483,7 +2801,7 @@ export default function OfflineGrader() {
           const mcqTotal = sortedKey.filter((k) => k.type === 'multiple_choice').length;
           if (localOut.gridTablesDetected > 0) {
             setLocalScanBanner(
-              `Mode Pemindai LJK Lokal aktif (tanpa API key server): ${localOut.gridTablesDetected} blok tabel dan ${localOut.matchedMcqCount}/${mcqTotal} nomor pilihan ganda terbaca langsung di perangkat. Silakan periksa potongan foto atau soal yang ditandai sebelum menyimpan.`
+              `Mode Pemindai LJK Lokal aktif (tanpa API key server): ${localOut.gridTablesDetected} blok tabel dan ${localOut.matchedMcqCount}/${mcqTotal} nomor pilihan ganda terbaca pada area yang diluruskan. Silakan cek potongan foto atau soal bertanda verifikasi sebelum menyimpan.`
             );
           } else {
             setLocalScanBanner(
@@ -2498,11 +2816,18 @@ export default function OfflineGrader() {
       // Restore original order by question number
       allItems.sort((a, b) => a.number - b.number);
 
-      // Crop thumbnails ALWAYS from untouched ORIGINAL oriented photo
-      setGradingProgress('Menyiapkan potongan foto bukti asli...');
+      // Validate Zoom bbox consistency & uniqueness on the EXACT coordinate image BEFORE cropping thumbnails
+      setGradingProgress('Memvalidasi posisi baris & menyiapkan potongan foto Zoom...');
+      let validatedItems: GradedItem[] = allItems;
+      if (originalDataUrl && !usedLocalFallback) {
+        const zCheck = await validateItemsZoomConsistencyFromDataUrl(originalDataUrl, allItems);
+        validatedItems = zCheck.items;
+      }
+
+      // Crop evidence thumbnails from the exact same rectified/deskewed coordinate image
       const itemsWithEvidence = originalDataUrl
-        ? await cropEvidenceThumbnails(originalDataUrl, allItems)
-        : allItems;
+        ? await cropEvidenceThumbnails(originalDataUrl, validatedItems)
+        : validatedItems;
 
       const totals = computeGraderSummaryTotals(itemsWithEvidence, null);
       const combinedResult: GradingResult = {
@@ -3484,9 +3809,16 @@ export default function OfflineGrader() {
   const handleNextStudent = () => {
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     activeRunIdRef.current += 1;
+    mappingReqIdRef.current += 1;
+    aiImageCacheRef.current = null;
     setSelectedFile(null);
     setPreviewUrl('');
+    setRawOriginalPhotoUrl('');
     setOrientedPhotoDataUrl('');
+    setMappedSheet(null);
+    setCustomCropBounds(null);
+    setShowCropAdjuster(false);
+    setPreviewTab('rectified');
     setLastImageEnhanced(false);
     setRotationDeg(0);
     setGradingResult(null);
@@ -4416,11 +4748,11 @@ export default function OfflineGrader() {
                         />
                         <button
                           type="button"
-                          onClick={() => cameraInputRef.current?.click()}
+                          onClick={openGuidedCamera}
                           className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                         >
                           <Camera className="w-3.5 h-3.5" />
-                          <span>Kamera</span>
+                          <span>Kamera Panduan</span>
                         </button>
                         <button
                           type="button"
@@ -4473,7 +4805,7 @@ export default function OfflineGrader() {
                       <div className="flex flex-wrap gap-2 pt-1">
                         <button
                           type="button"
-                          onClick={() => cameraInputRef.current?.click()}
+                          onClick={openGuidedCamera}
                           className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                         >
                           <Camera className="w-3.5 h-3.5" />
@@ -4507,7 +4839,71 @@ export default function OfflineGrader() {
                     </div>
                   ) : (
                     <div className="space-y-3">
-                      <div className="relative rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 overflow-hidden flex items-center justify-center min-h-[260px] max-h-[380px]">
+                      {selectedFile.type !== 'application/pdf' && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                          <div className="inline-flex items-center gap-1 bg-white dark:bg-slate-900 p-1 rounded-lg border border-slate-200 dark:border-slate-700">
+                            <button
+                              type="button"
+                              onClick={() => setPreviewTab('rectified')}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                                previewTab === 'rectified'
+                                  ? 'bg-indigo-600 text-white'
+                                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              Area PG Diluruskan
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPreviewTab('original')}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                                previewTab === 'original'
+                                  ? 'bg-indigo-600 text-white'
+                                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              Foto Asli
+                            </button>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            {isPreparingSheet ? (
+                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-semibold">
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                                Mendeteksi sudut &amp; meluruskan tabel...
+                              </span>
+                            ) : mappedSheet ? (
+                              <>
+                                <span
+                                  className={`px-2 py-0.5 rounded-md font-semibold border ${
+                                    mappedSheet.gridDetected
+                                      ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                      : 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                                  }`}
+                                >
+                                  {mappedSheet.gridDetected
+                                    ? `Tabel PG: ${mappedSheet.tableCount} blok • ${mappedSheet.rowCount} baris`
+                                    : 'Area PG dipetakan manual'}
+                                </span>
+                                {(mappedSheet.quality.isTooDark ||
+                                  mappedSheet.quality.isBlurry ||
+                                  mappedSheet.quality.isClipped ||
+                                  mappedSheet.quality.isTilted) ? (
+                                  <span className="px-2 py-0.5 rounded-md font-semibold bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                                    {mappedSheet.quality.qualitySummary}
+                                  </span>
+                                ) : (
+                                  <span className="px-2 py-0.5 rounded-md font-semibold bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                                    Siap dikoreksi (miring {mappedSheet.quality.skewAngleDeg.toFixed(1)}°)
+                                  </span>
+                                )}
+                              </>
+                            ) : null}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="relative rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 overflow-hidden flex items-center justify-center min-h-[260px] max-h-[400px]">
                         {selectedFile.type === 'application/pdf' ? (
                           <div className="p-6 text-center">
                             <BookOpen className="w-10 h-10 text-indigo-600 mx-auto mb-2" />
@@ -4515,22 +4911,36 @@ export default function OfflineGrader() {
                             <p className="text-xs text-slate-500 mt-1">Dokumen PDF siap diperiksa</p>
                           </div>
                         ) : (
-                          <img
-                            src={previewUrl}
-                            alt="Pratinjau Lembar Jawaban"
-                            className="max-h-[360px] w-auto object-contain transition-transform duration-200 cursor-zoom-in"
-                            style={{ transform: `rotate(${rotationDeg}deg)` }}
-                            onClick={() =>
-                              setZoomImage({
-                                url: previewUrl,
-                                title: `Foto Lembar Jawaban — ${resolvedStudentName}`,
-                                rotatedDeg: rotationDeg
-                              })
-                            }
-                          />
+                          (() => {
+                            const activePreviewSrc =
+                              previewTab === 'rectified' && mappedSheet?.rectifiedMcqDataUrl
+                                ? mappedSheet.rectifiedMcqDataUrl
+                                : rawOriginalPhotoUrl || previewUrl;
+                            const activePreviewRot =
+                              previewTab === 'rectified' && mappedSheet?.rectifiedMcqDataUrl ? 0 : rotationDeg;
+                            const activePreviewTitle =
+                              previewTab === 'rectified' && mappedSheet?.rectifiedMcqDataUrl
+                                ? `Area Pilihan Ganda Diluruskan — ${resolvedStudentName}`
+                                : `Foto Asli Lembar Jawaban — ${resolvedStudentName}`;
+                            return (
+                              <img
+                                src={activePreviewSrc}
+                                alt={activePreviewTitle}
+                                className="max-h-[380px] w-auto object-contain transition-transform duration-200 cursor-zoom-in"
+                                style={activePreviewRot ? { transform: `rotate(${activePreviewRot}deg)` } : undefined}
+                                onClick={() =>
+                                  setZoomImage({
+                                    url: activePreviewSrc,
+                                    title: activePreviewTitle,
+                                    rotatedDeg: activePreviewRot
+                                  })
+                                }
+                              />
+                            );
+                          })()
                         )}
 
-                        <div className="absolute top-3 right-3 flex items-center gap-1.5">
+                        <div className="absolute top-3 right-3 flex flex-wrap items-center justify-end gap-1.5">
                           {selectedFile.type !== 'application/pdf' && (
                             <>
                               <button
@@ -4541,19 +4951,52 @@ export default function OfflineGrader() {
                               >
                                 <RotateCw className="w-4 h-4" />
                               </button>
+                              {mappedSheet && (
+                                <button
+                                  type="button"
+                                  onClick={() => setShowCropAdjuster((prev) => !prev)}
+                                  className={`px-2.5 py-2 rounded-xl border shadow-sm text-xs font-bold flex items-center gap-1 cursor-pointer ${
+                                    showCropAdjuster
+                                      ? 'bg-indigo-600 text-white border-indigo-600'
+                                      : 'bg-white/95 dark:bg-slate-900/95 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-white'
+                                  }`}
+                                  title="Atur ulang batas pemotongan area PG"
+                                >
+                                  <Crop className="w-3.5 h-3.5" />
+                                  <span className="hidden sm:inline">Atur Batas</span>
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                onClick={() =>
+                                onClick={() => {
+                                  const activeSrc =
+                                    previewTab === 'rectified' && mappedSheet?.rectifiedMcqDataUrl
+                                      ? mappedSheet.rectifiedMcqDataUrl
+                                      : rawOriginalPhotoUrl || previewUrl;
+                                  const activeRot =
+                                    previewTab === 'rectified' && mappedSheet?.rectifiedMcqDataUrl ? 0 : rotationDeg;
                                   setZoomImage({
-                                    url: previewUrl,
-                                    title: `Foto Lembar Jawaban — ${resolvedStudentName}`,
-                                    rotatedDeg: rotationDeg
-                                  })
-                                }
+                                    url: activeSrc,
+                                    title:
+                                      previewTab === 'rectified' && mappedSheet?.rectifiedMcqDataUrl
+                                        ? `Perbesar Tabel PG — ${resolvedStudentName}`
+                                        : `Foto Asli Lembar Jawaban — ${resolvedStudentName}`,
+                                    rotatedDeg: activeRot
+                                  });
+                                }}
                                 className="p-2 rounded-xl bg-white/95 dark:bg-slate-900/95 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 shadow-sm hover:bg-white cursor-pointer"
-                                title="Perbesar foto"
+                                title="Perbesar tabel pilihan ganda"
                               >
                                 <ZoomIn className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={openGuidedCamera}
+                                className="px-2.5 py-2 rounded-xl bg-white/95 dark:bg-slate-900/95 text-indigo-700 dark:text-indigo-300 border border-slate-200 dark:border-slate-700 shadow-sm hover:bg-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                                title="Ambil ulang foto via kamera panduan"
+                              >
+                                <Camera className="w-3.5 h-3.5" />
+                                <span className="hidden sm:inline">Ambil Ulang</span>
                               </button>
                             </>
                           )}
@@ -4563,7 +5006,12 @@ export default function OfflineGrader() {
                               if (previewUrl) URL.revokeObjectURL(previewUrl);
                               setSelectedFile(null);
                               setPreviewUrl('');
+                              setRawOriginalPhotoUrl('');
                               setOrientedPhotoDataUrl('');
+                              setMappedSheet(null);
+                              setCustomCropBounds(null);
+                              setShowCropAdjuster(false);
+                              aiImageCacheRef.current = null;
                               setGradingResult(null);
                               setLocalScanBanner('');
                               setPhotoRejection(null);
@@ -4576,6 +5024,109 @@ export default function OfflineGrader() {
                           </button>
                         </div>
                       </div>
+
+                      {/* Pengaturan Batas Pemotongan Area PG */}
+                      {showCropAdjuster && mappedSheet && selectedFile.type !== 'application/pdf' && (
+                        <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <p className="text-xs font-bold text-slate-800 dark:text-white">
+                                Sesuaikan Batas Pemotongan Area Pilihan Ganda
+                              </p>
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                Geser batas jika bagian nomor 1–10 atau kolom kanan terpotong atau terlalu longgar.
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCustomCropBounds(null);
+                                handleUpdateCropBounds(mappedSheet.detectedBounds);
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 flex items-center gap-1 cursor-pointer"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>Reset Otomatis</span>
+                            </button>
+                          </div>
+                          {(() => {
+                            const activeBounds = customCropBounds || mappedSheet.appliedBounds;
+                            const pct = (v: number) => Math.round(v * 100);
+                            return (
+                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-[11px]">
+                                <label className="space-y-1">
+                                  <span className="font-semibold text-slate-600 dark:text-slate-300 flex justify-between">
+                                    <span>Atas</span>
+                                    <span className="tabular-nums">{pct(activeBounds.top)}%</span>
+                                  </span>
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={60}
+                                    value={pct(activeBounds.top)}
+                                    onChange={(e) => {
+                                      const nextTop = Math.min(Number(e.target.value) / 100, activeBounds.bottom - 0.15);
+                                      handleUpdateCropBounds({ ...activeBounds, top: Math.max(0, nextTop) });
+                                    }}
+                                    className="w-full accent-indigo-600"
+                                  />
+                                </label>
+                                <label className="space-y-1">
+                                  <span className="font-semibold text-slate-600 dark:text-slate-300 flex justify-between">
+                                    <span>Bawah</span>
+                                    <span className="tabular-nums">{pct(activeBounds.bottom)}%</span>
+                                  </span>
+                                  <input
+                                    type="range"
+                                    min={25}
+                                    max={100}
+                                    value={pct(activeBounds.bottom)}
+                                    onChange={(e) => {
+                                      const nextBottom = Math.max(Number(e.target.value) / 100, activeBounds.top + 0.15);
+                                      handleUpdateCropBounds({ ...activeBounds, bottom: Math.min(1, nextBottom) });
+                                    }}
+                                    className="w-full accent-indigo-600"
+                                  />
+                                </label>
+                                <label className="space-y-1">
+                                  <span className="font-semibold text-slate-600 dark:text-slate-300 flex justify-between">
+                                    <span>Kiri</span>
+                                    <span className="tabular-nums">{pct(activeBounds.left)}%</span>
+                                  </span>
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={45}
+                                    value={pct(activeBounds.left)}
+                                    onChange={(e) => {
+                                      const nextLeft = Math.min(Number(e.target.value) / 100, activeBounds.right - 0.2);
+                                      handleUpdateCropBounds({ ...activeBounds, left: Math.max(0, nextLeft) });
+                                    }}
+                                    className="w-full accent-indigo-600"
+                                  />
+                                </label>
+                                <label className="space-y-1">
+                                  <span className="font-semibold text-slate-600 dark:text-slate-300 flex justify-between">
+                                    <span>Kanan</span>
+                                    <span className="tabular-nums">{pct(activeBounds.right)}%</span>
+                                  </span>
+                                  <input
+                                    type="range"
+                                    min={55}
+                                    max={100}
+                                    value={pct(activeBounds.right)}
+                                    onChange={(e) => {
+                                      const nextRight = Math.max(Number(e.target.value) / 100, activeBounds.left + 0.2);
+                                      handleUpdateCropBounds({ ...activeBounds, right: Math.min(1, nextRight) });
+                                    }}
+                                    className="w-full accent-indigo-600"
+                                  />
+                                </label>
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      )}
 
                       <button
                         type="button"
@@ -4681,14 +5232,14 @@ export default function OfflineGrader() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {(orientedPhotoDataUrl || editingOriginalPhotoUrl || previewUrl) && (
+                  {(rawOriginalPhotoUrl || editingOriginalPhotoUrl || orientedPhotoDataUrl || previewUrl) && (
                     <button
                       type="button"
                       onClick={() =>
                         setZoomImage({
-                          url: orientedPhotoDataUrl || editingOriginalPhotoUrl || previewUrl,
+                          url: rawOriginalPhotoUrl || editingOriginalPhotoUrl || orientedPhotoDataUrl || previewUrl,
                           title: `Foto Asli Lembar Jawaban — ${resolvedStudentName}`,
-                          rotatedDeg: orientedPhotoDataUrl || editingOriginalPhotoUrl ? 0 : rotationDeg
+                          rotatedDeg: rawOriginalPhotoUrl || editingOriginalPhotoUrl || orientedPhotoDataUrl ? 0 : rotationDeg
                         })
                       }
                       className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 cursor-pointer"
@@ -5052,6 +5603,14 @@ export default function OfflineGrader() {
                                       alt={`Bukti No. ${item.number}`}
                                       className="w-full h-full object-contain"
                                     />
+                                    {item.zoomValidated === false && (
+                                      <span
+                                        className="absolute top-0.5 left-0.5 px-1 py-0.5 rounded bg-amber-500/90 text-white text-[8.5px] font-bold leading-none"
+                                        title="Posisi potongan baris perlu dipastikan"
+                                      >
+                                        Cek
+                                      </span>
+                                    )}
                                     <span className="absolute bottom-0.5 right-0.5 px-1.5 py-0.5 rounded bg-slate-900/75 text-white text-[9px] font-bold opacity-85 group-hover:opacity-100">
                                       Zoom
                                     </span>
@@ -5653,18 +6212,44 @@ export default function OfflineGrader() {
         </div>
       )}
 
-      {/* Modal Zoom Gambar (Foto Penuh / Potongan Bukti + Geser Baris Presisi) */}
+      {/* Modal Zoom Gambar (Foto Penuh / Potongan Bukti + Perbesaran & Geser Baris Presisi) */}
       {zoomImage && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-xs flex flex-col items-center justify-center p-4 gap-3"
+          className="fixed inset-0 z-50 bg-slate-950/88 backdrop-blur-xs flex flex-col items-center justify-center p-4 gap-3"
           onClick={() => setZoomImage(null)}
         >
           <div
-            className="flex flex-wrap items-center justify-between gap-2 w-full max-w-4xl text-white"
+            className="flex flex-wrap items-center justify-between gap-2 w-full max-w-5xl text-white"
             onClick={(e) => e.stopPropagation()}
           >
             <span className="text-sm font-bold">{zoomImage.title}</span>
             <div className="flex flex-wrap items-center gap-1.5">
+              <div className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-1.5 py-1">
+                <button
+                  type="button"
+                  onClick={() => setZoomScale((s) => Math.max(0.75, Number((s - 0.25).toFixed(2))))}
+                  className="p-1 rounded hover:bg-white/20 cursor-pointer"
+                  title="Perkecil tampilan"
+                >
+                  <ZoomOut className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoomScale(1)}
+                  className="px-1.5 text-[11px] font-bold tabular-nums hover:underline cursor-pointer"
+                  title="Kembalikan ke 100%"
+                >
+                  {Math.round(zoomScale * 100)}%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoomScale((s) => Math.min(4, Number((s + 0.25).toFixed(2))))}
+                  className="p-1 rounded hover:bg-white/20 cursor-pointer"
+                  title="Perbesar tampilan"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+              </div>
               {typeof zoomImage.itemNumber === 'number' && orientedPhotoDataUrl && gradingResult && (
                 <>
                   <button
@@ -5741,7 +6326,7 @@ export default function OfflineGrader() {
                     type="button"
                     onClick={() =>
                       setZoomImage({
-                        url: orientedPhotoDataUrl,
+                        url: rawOriginalPhotoUrl || orientedPhotoDataUrl,
                         title: `Foto Lembar Jawaban Penuh — ${resolvedStudentName}`
                       })
                     }
@@ -5760,13 +6345,154 @@ export default function OfflineGrader() {
               </button>
             </div>
           </div>
-          <img
-            src={zoomImage.url}
-            alt={zoomImage.title}
-            className="max-w-full max-h-[82vh] object-contain rounded-xl shadow-2xl bg-white"
-            style={zoomImage.rotatedDeg ? { transform: `rotate(${zoomImage.rotatedDeg}deg)` } : undefined}
+          <div
+            className="w-full max-w-5xl max-h-[80vh] overflow-auto flex items-center justify-center rounded-xl"
             onClick={(e) => e.stopPropagation()}
-          />
+          >
+            <img
+              src={zoomImage.url}
+              alt={zoomImage.title}
+              className="object-contain rounded-xl shadow-2xl bg-white transition-all duration-150"
+              style={{
+                maxWidth: zoomScale === 1 ? '100%' : 'none',
+                maxHeight: zoomScale === 1 ? '78vh' : 'none',
+                width: zoomScale === 1 ? 'auto' : `${Math.round(zoomScale * 100)}%`,
+                ...(zoomImage.rotatedDeg ? { transform: `rotate(${zoomImage.rotatedDeg}deg)` } : {})
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Modal Kamera Panduan Bingkai Lembar Jawaban */}
+      {cameraModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/95 flex flex-col items-center justify-between p-3 sm:p-5 text-white">
+          <div className="w-full max-w-3xl flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm sm:text-base font-bold">Kamera Panduan Lembar Jawaban</h3>
+              <p className="text-[11px] text-slate-300">
+                Posisikan seluruh kertas di bingkai luar &amp; tabel PG di area kotak atas. Pastikan kamera lurus.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={closeGuidedCamera}
+              className="p-2 rounded-full bg-white/15 hover:bg-white/25 cursor-pointer"
+              title="Tutup kamera"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div className="relative w-full max-w-3xl flex-1 my-3 rounded-2xl overflow-hidden bg-black border border-white/15 flex items-center justify-center">
+            {capturedSnapshotUrl ? (
+              <img
+                src={capturedSnapshotUrl}
+                alt="Hasil Tangkap Kamera"
+                className="w-full h-full max-h-[68vh] object-contain"
+              />
+            ) : (
+              <>
+                <video
+                  ref={cameraVideoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className="w-full h-full max-h-[68vh] object-contain"
+                />
+                {/* Bingkai Panduan Non-Destruktif (hanya visual overlay, tidak memotong foto) */}
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4 sm:p-6">
+                  <div className="relative w-full h-full max-w-[92%] max-h-[94%] rounded-2xl border-2 border-white/75 shadow-[0_0_0_9999px_rgba(2,6,23,0.38)] flex flex-col justify-between p-3">
+                    <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-white/90">
+                      <span className="px-2 py-0.5 rounded bg-slate-900/75">Bingkai Seluruh Lembar</span>
+                      <span className="px-2 py-0.5 rounded bg-slate-900/75">Posisi Lurus (0°)</span>
+                    </div>
+
+                    {/* Area Panduan Tabel Pilihan Ganda */}
+                    <div className="w-full h-[54%] rounded-xl border-2 border-dashed border-emerald-400/90 bg-emerald-400/5 flex flex-col items-center justify-center relative px-3 text-center">
+                      <div className="w-full border-t border-emerald-300/40 absolute top-1/2 left-0" />
+                      <span className="relative z-10 px-2.5 py-1 rounded-lg bg-slate-950/80 text-emerald-300 text-[11px] font-bold">
+                        Area Tabel Pilihan Ganda (No. 1–40) — Pastikan Tidak Terpotong
+                      </span>
+                    </div>
+
+                    <div className="text-center">
+                      <span className="px-2.5 py-0.5 rounded bg-slate-900/75 text-[10px] text-slate-200">
+                        Jika ada soal Uraian, biarkan di bawah kotak hijau dalam bingkai luar
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* Indikator Kualitas Real-Time */}
+            {!capturedSnapshotUrl && cameraQuality && (
+              <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 z-20 flex flex-wrap items-center justify-center gap-1.5">
+                <span
+                  className={`px-3 py-1 rounded-full text-xs font-bold shadow-lg ${
+                    cameraQuality.isTooDark || cameraQuality.isBlurry || cameraQuality.isClipped
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'bg-emerald-500 text-slate-950'
+                  }`}
+                >
+                  {cameraQuality.statusLabel}
+                </span>
+              </div>
+            )}
+
+            {cameraError && (
+              <div className="absolute inset-0 bg-slate-950/90 flex items-center justify-center p-6 text-center">
+                <p className="text-xs text-rose-300 font-semibold">{cameraError}</p>
+              </div>
+            )}
+          </div>
+
+          <div className="w-full max-w-3xl flex flex-wrap items-center justify-center gap-2.5">
+            {capturedSnapshotUrl ? (
+              <>
+                <button
+                  type="button"
+                  onClick={retakeGuidedPhoto}
+                  className="px-4 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                  <span>Ambil Ulang</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={confirmGuidedPhoto}
+                  className="px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-slate-950 text-xs sm:text-sm font-black flex items-center gap-1.5 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>Gunakan Foto Ini</span>
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeGuidedCamera();
+                    fileInputRef.current?.click();
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Upload className="w-4 h-4" />
+                  <span>Pilih dari Galeri</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={snapGuidedPhoto}
+                  disabled={!cameraStreamReady}
+                  className="px-6 py-3 rounded-full bg-indigo-500 hover:bg-indigo-600 disabled:opacity-50 text-white text-sm font-black flex items-center gap-2 shadow-lg cursor-pointer"
+                >
+                  <Camera className="w-4 h-4" />
+                  <span>Ambil Foto</span>
+                </button>
+              </>
+            )}
+          </div>
         </div>
       )}
     </div>

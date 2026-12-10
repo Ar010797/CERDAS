@@ -37,6 +37,7 @@ import {
 } from '../../lib/raporService';
 import { optimizeSchoolImage } from '../../lib/signatureProcessor';
 import RaporDocumentView from '../../components/rapor/RaporDocumentView';
+import RaporTabsNav from '../../components/rapor/RaporTabsNav';
 
 type DesignTab = 'identitas' | 'logo' | 'watermark' | 'mapel';
 
@@ -343,6 +344,11 @@ export default function RaporSettingsDesign() {
           </button>
         </div>
       </div>
+
+      <RaporTabsNav
+        basePath={userData?.role === 'Admin' ? '/admin/rapor' : '/guru/rapor'}
+        active="desain"
+      />
 
       {toast && (
         <div
